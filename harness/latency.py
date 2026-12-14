@@ -36,7 +36,7 @@ def run_pass(questions: list[dict], vendor_keys: list[str], *, out_dir: Path, mo
     for v in vendor_keys:
         print(f"== {v}", flush=True)
         runner.run(questions, [v], out_dir=out_dir / v, repeats=1, mode=mode, today=today, data_label=data_label,
-                   single_concurrency=1, multi_concurrency=1, grade=False)
+                   single_concurrency=1, multi_concurrency=1, grade=False, one_pool=True)
     path = write_latency(out_dir, vendor_keys)
     print(f"latency: {path}")
     return path

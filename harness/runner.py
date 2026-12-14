@@ -60,8 +60,10 @@ def done_runs(out_dir: Path, retry_vendor_errors: bool = False) -> set[tuple[str
 
 def run(questions: list[dict], vendor_keys: list[str], *, out_dir: Path, repeats: int, mode: str, today: str,
         data_label: str, single_concurrency: int = 64, multi_concurrency: int = 32,
-        retry_vendor_errors: bool = False, warm: bool = True, grade: bool = True) -> Path:
-    """grade=False (latency runs) skips the judge: rows carry judge_error 'not graded' and `rejudge` grades them later."""
+        retry_vendor_errors: bool = False, warm: bool = True, grade: bool = True, one_pool: bool = False) -> Path:
+    """grade=False (latency runs) skips the judge: rows carry judge_error 'not graded' and `rejudge` grades them later.
+    one_pool=True (latency runs) runs both classes in one pool of single_concurrency threads, so with 1 only one
+    question is ever in flight."""
     setup = config.class_setup(mode)
     manifest_path = out_dir / "manifest.json"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -115,9 +117,10 @@ def run(questions: list[dict], vendor_keys: list[str], *, out_dir: Path, repeats
 
     errors = judge_fails = 0
     spent = 0.0
-    # One pool per class, so slow multi-hop jobs never hold threads the single-search jobs could use.
-    pools = {"single": ThreadPoolExecutor(max_workers=single_concurrency),
-             "multi": ThreadPoolExecutor(max_workers=multi_concurrency)}
+    # One pool per class, so slow multi-hop jobs never hold threads the single-search jobs could use; one_pool shares
+    # a single pool, as two pools of 1 would still run a historical and a multi-hop question side by side.
+    single = ThreadPoolExecutor(max_workers=single_concurrency)
+    pools = {"single": single, "multi": single if one_pool else ThreadPoolExecutor(max_workers=multi_concurrency)}
     with pools["single"], pools["multi"]:
         futures = {pools[job[0]["search"]].submit(work, job): job for job in jobs}
         for i, fut in enumerate(as_completed(futures), 1):
