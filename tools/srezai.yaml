@@ -1,0 +1,11 @@
+# срезAI (srezai.ru) — Russian web-access API for AI agents: search, page read,
+# PDF/docs, extraction. Prices are list prices in RUB (0.10 ₽ per search and per
+# page read) converted at 80 RUB/USD; update both sides if the rate moves.
+tool: srezai
+setups:
+  srezai:
+    name: срезAI Search
+    options: {}
+    pricing:
+      list_usd: 0.00125
+      fetch_usd: 0.00125
