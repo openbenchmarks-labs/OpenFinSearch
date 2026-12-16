@@ -110,3 +110,101 @@ def test_firecrawl_without_enrichment_ignores_additional_results(monkeypatch):
     assert plain.search_request("q", 5).body == {"query": "q", "limit": 5}
     payload = {"data": {"web": [{"url": "https://a.example/"}], "additionalResults": [{"url": "https://b.example/"}]}}
     assert [h["url"] for h in plain.parse_hits(payload, 5)] == ["https://a.example/"]
+
+
+def test_linkup_depths_and_fetch_modes(monkeypatch):
+    """Linkup search depths and fetch modes.
+    Dry: all HTTP calls are scripted; nothing reaches Linkup.
+    """
+    monkeypatch.setenv("LINKUP_API_KEY", "k")
+
+    cases = [
+        ("linkup_flash", "flash", "standard", 0.005, 0.001),
+        ("linkup_fast", "fast", "standard", 0.005, 0.001),
+        ("linkup_standard", "standard", "standard", 0.005, 0.001),
+        ("linkup_deep", "deep", "standard", 0.050, 0.001),
+        ("linkup_flash_pro_fetch", "flash", "pro", 0.005, 0.005),
+        ("linkup_fast_pro_fetch", "fast", "pro", 0.005, 0.005),
+        ("linkup_standard_pro_fetch", "standard", "pro", 0.005, 0.005),
+        ("linkup_deep_pro_fetch", "deep", "pro", 0.050, 0.005),
+    ]
+
+    assert {case[0] for case in cases} <= set(adapters.BOARD_VENDORS)
+    assert adapters.required_env(["linkup_fast"]) == ["LINKUP_API_KEY"]
+
+    search_response = {
+        "results": [
+            {
+                "name": "Apple Q4 Earnings",
+                "url": "https://investor.apple.com/example",
+                "content": "Apple reported quarterly revenue growth.",
+                "publishedAt": "2026-10-29",
+                "type": "text",
+            }
+        ]
+    }
+
+    fetch_response = {
+        "markdown": "# Apple earnings\nRevenue increased.",
+        "url": "https://investor.apple.com/example",
+        "title": "Apple earnings",
+    }
+
+    replies = []
+    for _ in cases:
+        replies.extend([
+            _reply(200, search_response),
+            _reply(200, fetch_response),
+        ])
+
+    sent = _scripted(monkeypatch, replies)
+
+    for setup, depth, fetch_mode, search_cost, fetch_cost in cases:
+
+        # Search
+        call = adapters.search(
+            setup,
+            "Apple quarterly revenue 2026",
+            max_results=10,
+        )
+
+        assert call.status == "ok"
+        assert call.cost_usd == search_cost
+        assert call.hits[0]["title"] == "Apple Q4 Earnings"
+        assert call.hits[0]["url"] == "https://investor.apple.com/example"
+        assert call.hits[0]["published"] == "2026-10-29"
+
+        assert sent[-1].method == "POST"
+        assert sent[-1].url == "https://api.linkup.so/v1/search"
+        assert sent[-1].body == {
+            "q": "Apple quarterly revenue 2026",
+            "depth": depth,
+            "outputType": "searchResults",
+            "maxResults": 10,
+        }
+
+        # Native fetch
+        page = adapters.fetch(
+            setup,
+            "https://investor.apple.com/example",
+            objective="Find quarterly revenue",
+            max_chars=500,
+        )
+
+        assert page.status == "ok"
+        assert page.cost_usd == fetch_cost
+        assert page.page["text"] == fetch_response["markdown"]
+        assert page.page["title"] == "Apple earnings"
+        assert page.page["final_url"] == fetch_response["url"]
+
+        assert sent[-1].method == "POST"
+        assert sent[-1].url == "https://api.linkup.so/v1/fetch"
+        assert sent[-1].body == {
+            "url": "https://investor.apple.com/example",
+            "extractImages": False,
+            "includeRawContent": False,
+            "renderJs": False,
+            "mode": fetch_mode,
+        }
+
+    assert len(sent) == 16

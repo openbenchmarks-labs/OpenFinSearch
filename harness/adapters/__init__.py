@@ -25,12 +25,13 @@ from .tako import Tako
 from .tavily import Tavily
 from .tinyfish import TinyFish
 from .you import You
+from .linkup import Linkup
 
 TOOLS_DIR = Path(__file__).resolve().parents[2] / "tools"
 
 ADAPTERS: dict[str, type[Adapter]] = {
     "exa": Exa, "parallel": Parallel, "you": You, "tavily": Tavily, "nimble": Nimble, "firecrawl": Firecrawl,
-    "tako": Tako, "tinyfish": TinyFish, "perplexity": Perplexity, "brave": Brave, "serp": Serp, "keenable": Keenable,
+    "tako": Tako, "tinyfish": TinyFish, "perplexity": Perplexity, "brave": Brave, "serp": Serp, "keenable": Keenable,"linkup": Linkup,
 }
 
 REGISTRY: dict[str, Adapter] = {}

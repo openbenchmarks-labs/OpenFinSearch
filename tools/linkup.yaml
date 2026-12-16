@@ -1,0 +1,75 @@
+
+tool: linkup
+
+setups:
+  linkup_flash:
+    name: Linkup Flash
+    options:
+      depth: flash
+      fetch_mode: standard
+    pricing:
+      list_usd: 0.005
+      fetch_usd: 0.001
+
+  linkup_fast:
+    name: Linkup Fast
+    options:
+      depth: fast
+      fetch_mode: standard
+    pricing:
+      list_usd: 0.005
+      fetch_usd: 0.001
+
+  linkup_standard:
+    name: Linkup Standard
+    options:
+      depth: standard
+      fetch_mode: standard
+    pricing:
+      list_usd: 0.005
+      fetch_usd: 0.001
+
+  linkup_deep:
+    name: Linkup Deep
+    options:
+      depth: deep
+      fetch_mode: standard
+    pricing:
+      list_usd: 0.050
+      fetch_usd: 0.001
+
+  linkup_flash_pro_fetch:
+    name: Linkup Flash + Pro Fetch
+    options:
+      depth: flash
+      fetch_mode: pro
+    pricing:
+      list_usd: 0.005
+      fetch_usd: 0.005
+
+  linkup_fast_pro_fetch:
+    name: Linkup Fast + Pro Fetch
+    options:
+      depth: fast
+      fetch_mode: pro
+    pricing:
+      list_usd: 0.005
+      fetch_usd: 0.005
+
+  linkup_standard_pro_fetch:
+    name: Linkup Standard + Pro Fetch
+    options:
+      depth: standard
+      fetch_mode: pro
+    pricing:
+      list_usd: 0.005
+      fetch_usd: 0.005
+
+  linkup_deep_pro_fetch:
+    name: Linkup Deep + Pro Fetch
+    options:
+      depth: deep
+      fetch_mode: pro
+    pricing:
+      list_usd: 0.050
+      fetch_usd: 0.005
