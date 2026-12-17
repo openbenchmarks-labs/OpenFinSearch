@@ -56,7 +56,7 @@ def _live_path(kind: str, where: str, names: tuple[str, ...]) -> Path:
 
 
 def _source(data: str) -> tuple[str, str]:
-    data = data or f"hf:{config.DATASET_REPO}"
+    data = data or f"hf:{config.dataset_repo()}"
     if data.startswith("hf:"):
         return "hf", data[3:]
     return "local", data

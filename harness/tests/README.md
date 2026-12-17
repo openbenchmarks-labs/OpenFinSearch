@@ -10,3 +10,4 @@ Offline tests for the harness. Run them all from the repo root with `.venv/bin/p
 - `test_runner.py` — Resume: `--retry-vendor-errors` re-queues only answers whose every search failed, after a backup.
 - `test_live_filings.py` — Live filings with a fake agent and judge: one search, one ask per tool, filing age on each row, and resume.
 - `test_live_lookup_requests.py` — Tako sends a different request in live lookup; other tools do not.
+- `test_env.py` — `.env` values reach `JUDGE_BACKEND` and `FINSEARCH_*` overrides at run time, not only at import time.

@@ -70,7 +70,7 @@ def cmd_run(args) -> None:
     keys = _vendor_list(args.vendors)
     check_env(keys, grade=not args.no_judge)
     run(questions, keys, out_dir=out_dir, repeats=args.repeats, mode=args.mode, today=args.today,
-        data_label=args.data or f"hf:{config.DATASET_REPO}",
+        data_label=args.data or f"hf:{config.dataset_repo()}",
         single_concurrency=args.single_concurrency, multi_concurrency=args.multi_concurrency,
         retry_vendor_errors=args.retry_vendor_errors, warm=not args.no_warm_up, grade=not args.no_judge,
         model=args.model)
@@ -94,7 +94,7 @@ def cmd_latency(args) -> None:
         raise SystemExit("no questions selected")
     check_env(keys, grade=False)
     run_pass(questions, keys, out_dir=out_dir, mode=args.mode, today=args.today,
-             data_label=args.data or f"hf:{config.DATASET_REPO}")
+             data_label=args.data or f"hf:{config.dataset_repo()}")
 
 
 def cmd_rejudge(args) -> None:
@@ -207,7 +207,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("run", help="historical and multi-hop lookup")
     p.add_argument("--data", default="", help="hf:<owner>/<name>[@rev], a local folder, or a .jsonl file "
-                                              f"(default hf:{config.DATASET_REPO})")
+                                              f"(default hf:{config.dataset_repo()})")
     p.add_argument("--tasks", default="historical-lookup,multi-hop-lookup")
     p.add_argument("--vendors", required=False, default="exa_lite")
     p.add_argument("--repeats", type=int, default=config.DEFAULT_REPEATS)
@@ -230,7 +230,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("latency", help="latency pass: each vendor on its own, one call in flight, not graded")
-    p.add_argument("--data", default="", help="as for run (default hf:" + config.DATASET_REPO + ")")
+    p.add_argument("--data", default="", help="as for run (default hf:" + config.dataset_repo() + ")")
     p.add_argument("--tasks", default="historical-lookup,multi-hop-lookup")
     p.add_argument("--vendors", required=True, help="comma-separated; they run one after another")
     p.add_argument("--ids", default="", help="comma-separated question ids (default: every question of --tasks)")
