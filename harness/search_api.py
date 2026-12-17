@@ -16,6 +16,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -144,11 +145,12 @@ def reported_cost(payload: Any) -> float | None:
     return total if total >= 0 else None
 
 
-DATE_KEYS = ("published_at", "publishedDate", "publish_date", "page_age", "date", "timestamp")
+DATE_KEYS = ("published_at", "publishedDate", "published_date", "publish_date", "page_age", "date", "timestamp")
 
 
 def _day(value: Any) -> str | None:
-    """A date value as YYYY-MM-DD: ISO strings keep their date part, Unix timestamps are read as UTC."""
+    """A date value as YYYY-MM-DD: ISO strings keep their date part, Unix timestamps are read as UTC, and
+    RFC 2822 dates (Tavily's published_date) are parsed."""
     if isinstance(value, bool) or value in (None, ""):
         return None
     if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip().isdigit()):
@@ -156,8 +158,14 @@ def _day(value: Any) -> str | None:
             return datetime.fromtimestamp(int(value), timezone.utc).date().isoformat()
         except (OverflowError, OSError, ValueError):
             return None
-    m = re.match(r"\d{4}-\d{2}-\d{2}", str(value).strip())
-    return m.group(0) if m else None
+    text = str(value).strip()
+    m = re.match(r"\d{4}-\d{2}-\d{2}", text)
+    if m:
+        return m.group(0)
+    try:
+        return parsedate_to_datetime(text).date().isoformat()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def result_dates(payload: Any) -> dict[str, str]:

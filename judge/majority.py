@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from .answer_judge import FILINGS_RULES, JUDGE_MODEL, judge, judge_client
 from .board_summary import read_rows, write_summary
@@ -32,17 +34,35 @@ def key(r: dict) -> tuple[str, str, int]:
     return r["question_id"], r["vendor"], r.get("repeat", 0)
 
 
+def _valid_verdict(v: Any) -> bool:
+    return (isinstance(v, dict) and not v.get("judge_error") and "question_id" in v and "vendor" in v
+            and isinstance(v.get("correct"), bool))
+
+
 def load_grading(run_dir: Path, n: int) -> dict[tuple[str, str, int], dict]:
-    """Grading n's verdicts by (question, vendor, repeat); failed judge calls are left out."""
+    """Grading n's verdicts by (question, vendor, repeat); failed judge calls, corrupt JSON lines and malformed
+    records (no boolean correct) are left out, so the next grading pass grades them again."""
     path = run_dir / "gradings" / f"g{n}.jsonl"
     out: dict = {}
+    bad = 0
     if path.exists():
         with open(path) as fh:
             for line in fh:
-                if line.strip():
+                if not line.strip():
+                    continue
+                try:
                     v = json.loads(line)
-                    if not v.get("judge_error"):
-                        out[key(v)] = v
+                except json.JSONDecodeError:
+                    bad += 1
+                    continue
+                if not _valid_verdict(v):
+                    if not (isinstance(v, dict) and v.get("judge_error")):
+                        bad += 1
+                    continue
+                out[key(v)] = v
+    if bad:
+        print(f"grading {n}: ignored {bad} malformed record(s) in {path}; they are graded again on the next pass",
+              file=sys.stderr)
     return out
 
 
@@ -86,6 +106,8 @@ def grade_extra(run_dir: Path, questions: list[dict], *, grading: int, concurren
     def one(r: dict) -> None:
         try:
             got = judge(grader, qs[r["question_id"]], r["answer"], model=model, extra_rules=rules)
+            if not got.get("judge_error") and not isinstance(got.get("correct"), bool):
+                got = {"judge_error": "malformed judge response: missing boolean correct"}
         except Exception as exc:  # noqa: BLE001 - written as failed, graded again on the next pass
             got = {"judge_error": f"{type(exc).__name__}: {exc}"[:500]}
         rec = {"question_id": r["question_id"], "vendor": r["vendor"], "repeat": r.get("repeat", 0), **got}
@@ -102,6 +124,14 @@ def grade_extra(run_dir: Path, questions: list[dict], *, grading: int, concurren
     return stats["failed"]
 
 
+def _verdict(verdict: Any, grading: int, k: tuple[str, str, int]) -> bool:
+    value = verdict.get("correct") if isinstance(verdict, dict) else None
+    if not isinstance(value, bool):
+        raise SystemExit(f"grading {grading} verdict for {k} is malformed (no boolean correct); "
+                         f"run `finsearch grade --grading {grading}` again")
+    return value
+
+
 def majority_rows(rows: list[dict], g2: dict, g3: dict) -> list[dict]:
     """Each row with correct = the majority of its gradings, the separate verdicts kept, judge use summed."""
     out = []
@@ -110,11 +140,13 @@ def majority_rows(rows: list[dict], g2: dict, g3: dict) -> list[dict]:
         k = key(r)
         if k not in g2:
             raise SystemExit(f"grading 2 is missing {k}; run `finsearch grade --grading 2` first")
-        c1, c2 = bool(r["correct"]), bool(g2[k]["correct"])
+        c1, c2 = bool(r["correct"]), _verdict(g2[k], 2, k)
         extra = [g2[k]]
         if c1 != c2:
             if k not in g3:
-                raise SystemExit(f"grading 3 is missing {k}; run `finsearch grade --grading 3` first")
+                raise SystemExit(f"grading 3 is missing {k} (not run, failed, or malformed); "
+                                 f"run `finsearch grade --grading 3` first")
+            _verdict(g3[k], 3, k)
             extra.append(g3[k])
         votes = [c1] + [bool(g["correct"]) for g in extra]
         r.update(correct=sum(votes) * 2 > len(votes), correct_g1=c1, correct_g2=c2,

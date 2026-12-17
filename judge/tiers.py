@@ -45,7 +45,8 @@ def tiers(outcomes: dict[str, dict[tuple, bool]]) -> dict[str, dict]:
     """outcomes: tool -> {(question, repeat): correct}. Returns tool -> {tier, acc, vs_leader}, most accurate first;
     vs_leader is (leader, Holm-adjusted p, b, c) for a tool that joined a leader's tier, else None."""
     acc = {v: sum(o.values()) / len(o) for v, o in outcomes.items() if o}
-    left = sorted(acc, key=lambda v: -acc[v])
+    # Break accuracy ties by tool name so the same answers always give the same tiers, whatever the input order.
+    left = sorted(acc, key=lambda v: (-acc[v], v))
     placed: dict[str, dict] = {}
     tier = 0
     while left:
@@ -64,7 +65,7 @@ def tiers(outcomes: dict[str, dict[tuple, bool]]) -> dict[str, dict]:
             if adj >= ALPHA:
                 left.remove(v)
                 placed[v] = {"tier": tier, "acc": round(acc[v] * 100, 1), "vs_leader": (lead, round(adj, 4), b, c)}
-    return dict(sorted(placed.items(), key=lambda kv: -kv[1]["acc"]))
+    return dict(sorted(placed.items(), key=lambda kv: (-kv[1]["acc"], kv[0])))
 
 
 def task_outcomes(rows: list[dict]) -> dict[str, dict[str, dict[tuple, bool]]]:
