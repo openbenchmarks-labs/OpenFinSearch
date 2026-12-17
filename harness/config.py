@@ -11,8 +11,6 @@ from datetime import date
 
 from judge.answer_judge import FILINGS_JUDGE_MODEL, JUDGE_MODEL
 
-# Hugging Face dataset repo holding the public sample. Override with --data.
-DATASET_REPO = os.environ.get("FINSEARCH_DATASET_REPO", "openbenchmarks/OB-FinSearch")
 CONFIGS = {"historical-lookup": "single", "multi-hop-lookup": "multi"}   # dataset config -> search class
 LOOKUPS = {"historical": "single", "multi_hop": "multi"}                 # row `lookup` -> search class
 
@@ -20,10 +18,19 @@ LOOKUPS = {"historical": "single", "multi_hop": "multi"}                 # row `
 # mode "search" (the board): searches only. mode "search_fetch": adds a page-fetch budget.
 # The env overrides let a run name a different model; costs are always priced as the reference model.
 REFERENCE_MODELS = {"single": ("gpt-6-luna", "high"), "multi": ("gpt-6-luna", "high")}
-CLASS_MODELS = {
-    "single": (os.environ.get("FINSEARCH_SINGLE_MODEL", "gpt-6-luna"), "high"),
-    "multi": (os.environ.get("FINSEARCH_MULTI_MODEL", "gpt-6-luna"), "high"),
-}
+
+
+def dataset_repo() -> str:
+    """Hugging Face dataset repo holding the public sample. Read on each call so a .env loaded by the CLI applies."""
+    return os.environ.get("FINSEARCH_DATASET_REPO", "openbenchmarks/OB-FinSearch")
+
+
+def class_models() -> dict[str, tuple[str, str]]:
+    """The agent model per search class. Read on each call so a .env loaded by the CLI applies."""
+    return {
+        "single": (os.environ.get("FINSEARCH_SINGLE_MODEL", "gpt-6-luna"), "high"),
+        "multi": (os.environ.get("FINSEARCH_MULTI_MODEL", "gpt-6-luna"), "high"),
+    }
 # --model: one agent model for every question, at its effort. The model baselines under the board run GPT-6 Luna (the
 # board's model) and GPT-6.3 Astra; a --model run is priced as that model.
 MODEL_EFFORT = {"gpt-6-luna": "high", "gpt-6.3-astra": "high"}
@@ -54,11 +61,12 @@ PRICES = {
 
 def class_setup(mode: str, model: str = "") -> dict[str, dict]:
     """Each class's budget and model. model (--model, a MODEL_EFFORT key) replaces both classes' model and is priced
-    as itself; without it the classes keep CLASS_MODELS, priced as the reference model."""
+    as itself; without it the classes keep class_models(), priced as the reference model."""
     if model and model not in MODEL_EFFORT:
         raise ValueError(f"--model must be one of {', '.join(MODEL_EFFORT)}")
+    models = class_models()
     return {cls: {"config": cfg, "searches": s, "fetches": f,
-                  "model": model or CLASS_MODELS[cls][0], "effort": MODEL_EFFORT[model] if model else CLASS_MODELS[cls][1],
+                  "model": model or models[cls][0], "effort": MODEL_EFFORT[model] if model else models[cls][1],
                   "price_model": model or REFERENCE_MODELS[cls][0]}
             for cls, (cfg, s, f) in BUDGETS[mode].items()}
 

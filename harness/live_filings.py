@@ -43,7 +43,7 @@ def run(questions: list[dict], vendor_keys: list[str], *, out_dir: Path, data_la
         concurrency: int = 32) -> Path:
     """today: the date the agent is told; empty (the default) means the New York date of each send."""
     cfg, searches, fetches = config.LIVE_FILINGS_BUDGET
-    model, effort = config.CLASS_MODELS["single"]
+    model, effort = config.class_models()["single"]
     price_model = config.REFERENCE_MODELS["single"][0]
     manifest_path = out_dir / "manifest.json"
     out_dir.mkdir(parents=True, exist_ok=True)

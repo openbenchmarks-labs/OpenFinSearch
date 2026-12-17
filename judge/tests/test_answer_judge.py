@@ -38,7 +38,7 @@ def test_judge_model_and_trap_reach_the_prompt(monkeypatch):
     assert client.sent[0]["betas"] == [aj.FALLBACK_BETA] and client.sent[0]["fallbacks"] == "default"
     aj.judge(client, {"question": "Q?", "answer": "A"}, "A")
     assert client.sent[1]["model"] == "claude-opus-5-5" and "Trap (likely wrong answer)" not in client.sent[1]["messages"][0]["content"]
-    monkeypatch.setattr(aj, "JUDGE_BACKEND", "bedrock")
+    monkeypatch.setenv("JUDGE_BACKEND", "bedrock")
     aj.judge(client, q, "A", model=aj.FILINGS_JUDGE_MODEL)
     aj.judge(client, q, "A")
     assert [s["model"] for s in client.sent[2:]] == ["us.anthropic.claude-sonnet-5-5", "anthropic.claude-opus-5-5"]
