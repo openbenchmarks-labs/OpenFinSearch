@@ -70,3 +70,18 @@ def test_grade_extra_and_finalize(tmp_path, monkeypatch):
     assert final["a"]["correct"] is True and final["b"]["correct"] is False
     assert "majority" in json.loads((tmp_path / "final" / "manifest.json").read_text())["grading"]
     assert (tmp_path / "final" / "summary.md").exists()
+
+
+def test_grade_extra_defaults_to_filings_judge_model(tmp_path, monkeypatch):
+    rows = [row("a", "x", True, task="live-filings")]
+    (tmp_path / "results.jsonl").write_text(json.dumps(rows[0]) + "\n")
+    (tmp_path / "manifest.json").write_text(json.dumps({"data": "d", "task": "live-filings"}))
+    seen = {}
+    monkeypatch.setattr(majority, "judge_client", lambda model: seen.setdefault("client_model", model))
+    monkeypatch.setattr(majority, "judge", lambda c, q, ans, model, extra_rules: (
+        seen.setdefault("judge_model", model) and None
+        or {"correct": True, "reason": "r", "judge_input_tokens": 1, "judge_output_tokens": 1}
+    ))
+    majority.grade_extra(tmp_path, [{"id": "a", "answer": "R"}], grading=2)
+    assert seen["client_model"] == majority.FILINGS_JUDGE_MODEL
+    assert seen["judge_model"] == majority.FILINGS_JUDGE_MODEL

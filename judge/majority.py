@@ -22,7 +22,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .answer_judge import FILINGS_RULES, JUDGE_MODEL, judge, judge_client
+from .answer_judge import FILINGS_JUDGE_MODEL, FILINGS_RULES, JUDGE_MODEL, judge, judge_client
 from .board_summary import read_rows, write_summary
 
 FILINGS_TASK = "live-filings"
@@ -59,8 +59,9 @@ def grade_extra(run_dir: Path, questions: list[dict], *, grading: int, concurren
     from harness import config
 
     m = json.loads((run_dir / "manifest.json").read_text())
-    model = m.get("judge") or JUDGE_MODEL
-    rules = FILINGS_RULES if m.get("task") == FILINGS_TASK else ""
+    filings = m.get("task") == FILINGS_TASK
+    model = m.get("judge") or (FILINGS_JUDGE_MODEL if filings else JUDGE_MODEL)
+    rules = FILINGS_RULES if filings else ""
     rows = read_rows(run_dir)
     if bad := [r for r in rows if r.get("judge_error")]:
         raise SystemExit(f"{len(bad)} rows have no grading 1 (judge_error); run `finsearch rejudge {run_dir}` first")
