@@ -1,0 +1,19 @@
+tool: linkup
+live_limit:          # Linkup allows 10 requests/s per organization
+  rps: 8
+  concurrent: 8
+setups:
+  linkup_standard:
+    name: Linkup standard
+    options:
+      depth: standard
+    pricing:
+      list_usd: 0.005
+      fetch_usd: 0.001
+  linkup_deep:
+    name: Linkup deep
+    options:
+      depth: deep
+    pricing:
+      list_usd: 0.05
+      fetch_usd: 0.001

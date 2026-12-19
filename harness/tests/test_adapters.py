@@ -110,3 +110,25 @@ def test_firecrawl_without_enrichment_ignores_additional_results(monkeypatch):
     assert plain.search_request("q", 5).body == {"query": "q", "limit": 5}
     payload = {"data": {"web": [{"url": "https://a.example/"}], "additionalResults": [{"url": "https://b.example/"}]}}
     assert [h["url"] for h in plain.parse_hits(payload, 5)] == ["https://a.example/"]
+
+
+def test_linkup_standard_and_deep(monkeypatch):
+    assert {"linkup_standard", "linkup_deep"} <= set(adapters.BOARD_VENDORS)
+    assert adapters.required_env(["linkup_standard"]) == ["LINKUP_API_KEY"]
+    assert live_collect.limit_for("linkup_standard") is live_collect.limit_for("linkup_deep")
+    monkeypatch.setenv("LINKUP_API_KEY", "k")
+    sent = _scripted(monkeypatch, [
+        _reply(200, {"results": [{"url": "https://a.example/", "name": "A", "content": "s"}]}),
+        _reply(200, {"results": []}),
+        _reply(200, {"url": "https://a.example/", "markdown": "page"}),
+        _reply(200, {"url": "https://a.example/", "markdown": ""}),
+    ])
+    call = adapters.search("linkup_standard", "q")
+    assert sent[0].body == {"q": "q", "depth": "standard", "outputType": "searchResults", "includeImages": False}
+    assert call.cost_usd == 0.005 and call.hits == [{"url": "https://a.example/", "title": "A", "snippet": "s",
+                                                     "metadata": {}}]
+    assert adapters.search("linkup_deep", "q").cost_usd == 0.05 and sent[1].body["depth"] == "deep"
+    page = adapters.fetch("linkup_standard", "https://a.example/", objective="o", max_chars=100)
+    assert page.page["text"] == "page" and sent[2].body == {"url": "https://a.example/", "renderJs": False}
+    assert page.cost_usd == 0.001
+    assert adapters.fetch("linkup_standard", "https://a.example/", objective="o", max_chars=100).status == "error"
