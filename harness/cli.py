@@ -10,6 +10,7 @@
   finsearch grade runs/<stamp> --grading 2            grade every answer again (3: only where gradings 1 and 2 disagree)
   finsearch majority runs/<stamp> runs/<stamp>-final  final grade = majority of the gradings
   finsearch tiers runs/<stamp>-final                  McNemar tiers per task
+  finsearch publish-check runs/<stamp>-final [--live-dir <dir>] [--filings-dir <dir>] --out snapshot.json
   finsearch latency --vendors exa_lite,tavily --ids a,b   each vendor on its own, one call in flight -> latency.md
   finsearch live-collect --date 2026-10-07 --vendors exa_lite
   finsearch live-grade runs/live/<stamp> --closes keys/   grade against the answer key
@@ -134,6 +135,29 @@ def cmd_majority(args) -> None:
     from judge.majority import finalize
 
     finalize(Path(args.run_dir), Path(args.out_dir))
+
+
+def cmd_publish_check(args) -> None:
+    from judge.verify_snapshot import EXIT_BLOCKED, EXIT_INVALID, EXIT_OK, run_publish_check
+
+    try:
+        _payload, errors = run_publish_check(
+            Path(args.run_dir),
+            live_dir=Path(args.live_dir) if args.live_dir else None,
+            filings_dir=Path(args.filings_dir) if args.filings_dir else None,
+            out_path=Path(args.out) if args.out else None,
+        )
+    except ValueError as exc:
+        raise SystemExit(EXIT_INVALID) from exc
+    if errors:
+        for err in errors:
+            print(f"BLOCKED: {err}", file=sys.stderr)
+        raise SystemExit(EXIT_BLOCKED)
+    if args.out:
+        print(f"publish-check ok -> {args.out}")
+    else:
+        print("publish-check ok")
+    raise SystemExit(EXIT_OK)
 
 
 def cmd_tiers(args) -> None:
@@ -262,6 +286,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("run_dir")
     p.add_argument("out_dir", help="new directory for the final run (must not exist)")
     p.set_defaults(fn=cmd_majority)
+
+    p = sub.add_parser("publish-check", help="verify and build point-in-time /api/benchmarks JSON snapshot")
+    p.add_argument("run_dir")
+    p.add_argument("--live-dir", default="", help="optional graded weekday live-collect directory")
+    p.add_argument("--filings-dir", default="", help="optional same-day live-filings run directory")
+    p.add_argument("--out", default="", help="write validated snapshot JSON here (skipped when blocked)")
+    p.set_defaults(fn=cmd_publish_check)
 
     p = sub.add_parser("tiers", help="McNemar tiers per task from a run's results.jsonl -> tiers.json")
     p.add_argument("run_dir")
