@@ -11,10 +11,12 @@ MCP setup (`firecrawl_mcp`, Scout + Alexandria):
 Runs the multi-turn agent loop (`harness/agent.py:_run_mcp`) over Firecrawl's hosted MCP server
 (`https://mcp.firecrawl.dev/v2/mcp`) exposing `firecrawl_search`, `alexandria_library_search` (free catalogue
 browsing), `alexandria_library_read` (typed Alexandria providers including SEC EDGAR, Yahoo Finance, Fiscal.ai,
-StockAnalysis, and FRED), and `firecrawl_scrape` (in `search_fetch` mode only). For single-query live closing-price
-lookups (`live=True`), `search()` calls MCP `firecrawl_search` and, when a stock ticker is present in the query or
-returned URLs, also reads the live structured quote from Alexandria (`finance-yahoo-com/equities/quote`) and places
-that card ahead of the web results, priced at exact reported credits x `usd_per_credit` ($0.00083/credit).
+StockAnalysis, and FRED), and `firecrawl_scrape` (in `search_fetch` mode only). Sessions and immutable tool specs
+are cached thread-safely across concurrent workers, and any actual handshake latency is included honestly.
+For single-query live closing-price lookups (`live=True`), `search()` calls MCP `firecrawl_search` and, when a
+stock ticker is present in explicit ticker wordings or verified quote URLs matching the company name, also reads the
+live structured quote from Alexandria (`finance-yahoo-com/equities/quote`) and places that card ahead of the web
+results, priced at exact reported credits x `usd_per_credit` ($0.00083/credit).
 """
 
 from __future__ import annotations
@@ -25,23 +27,40 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..firecrawl_mcp import FirecrawlMcp, McpConnectionError, extract_mcp_credits
+from ..firecrawl_mcp import FirecrawlMcp, McpConnectionError, extract_mcp_credits_detail
 from ..search_api import Adapter, HttpRequest, VendorCall, dedupe, env, hit, json_headers, result_dates
 
 ADDITIONAL_URL = "firecrawl://additional-result"   # stands in for an additional result that carries no URL
 ALEXANDRIA_CARD_URL = "firecrawl://alexandria"
 _ET = ZoneInfo("America/New_York")
 
-_TICKER_RE = r"[A-Z]{1,5}(?:[.-][A-Z])?"
+# Explicit ticker symbols: US/intl equities such as AAPL, A, ON, BRK.B, BRK-B, MC.PA, 1211.HK, 7203.T.
+_TICKER_RE = r"(?:[A-Z]{1,5}(?:[.-][A-Z]{1,4})?|\d{1,5}\.[A-Z]{1,4})"
 _PAREN_TICKER = re.compile(rf"\(({_TICKER_RE})\)")
-_LEADING_TICKER = re.compile(rf"^({_TICKER_RE})\b")
 _WHAT_DID_TICKER = re.compile(rf"\bwhat did ({_TICKER_RE}) close\b")
-_YAHOO_QUOTE_URL = re.compile(r"https?://(?:[\w-]+\.)?finance\.yahoo\.com/quote/([A-Za-z]{1,5}(?:-[A-Za-z])?)(?:/|\?|$)")
-_STOCKANALYSIS_URL = re.compile(r"https?://(?:www\.)?stockanalysis\.com/stocks/([A-Za-z]{1,5}(?:\.[A-Za-z])?)(?:/|\?|$)")
-_NON_TICKERS = frozenset({
-    "A", "I", "AM", "PM", "ET", "EST", "EDT", "UTC", "US", "USA", "UK", "EU", "USD", "EUR",
-    "NYSE", "NASDAQ", "SEC", "ETF", "IPO", "CEO", "CFO", "Q1", "Q2", "Q3", "Q4",
-    "THE", "WHAT", "STOCK", "SHARE", "PRICE", "CLOSE", "ON", "AT", "IN", "OF", "FOR",
+# Strictly anchored to the explicit `{ticker}` wordings in harness/live_collect.py (`WORDINGS[0, 2, 5]`), never
+# matching `{name}`-only wordings (`{name} share price close ...`, `{name} stock closing price ...`, `BYD Company ...`).
+_EXPLICIT_SLOT_TICKER = re.compile(rf"^({_TICKER_RE})\s+(?:closing price|stock price at close|close)\b")
+_US_SHARE_CLASS_DOT = re.compile(r"^([A-Z]{1,4})\.([A-Z])$")
+_OPTION_SYMBOL = re.compile(r"\d{6}[CP]\d", re.IGNORECASE)
+_YAHOO_QUOTE_URL = re.compile(
+    r"https?://(?:[\w-]+\.)?finance\.yahoo\.com/quote/([A-Za-z0-9]{1,6}(?:[.-][A-Za-z]{1,4})?)(?:/|\?|$)"
+)
+_STOCKANALYSIS_URL = re.compile(
+    r"https?://(?:www\.)?stockanalysis\.com/stocks/([A-Za-z0-9]{1,6}(?:[.-][A-Za-z]{1,4})?)(?:/|\?|$)"
+)
+# Exclude only unambiguous non-ticker tokens; real single/two-letter NYSE tickers such as "A" (Agilent) and
+# "ON" (ON Semiconductor) are explicitly allowed on explicit ticker wordings.
+_EXPLICIT_NON_TICKERS = frozenset({
+    "AM", "PM", "ET", "EST", "EDT", "UTC", "USA", "USD", "EUR",
+    "NYSE", "NASDAQ", "SEC", "ETF", "IPO", "THE", "WHAT", "STOCK", "SHARE", "PRICE", "CLOSE",
+})
+_QUERY_STOP_WORDS = frozenset({
+    "what", "did", "close", "closed", "closing", "at", "on", "in", "of", "for", "the", "a", "an",
+    "stock", "share", "shares", "price", "prices", "official", "today", "yesterday", "company",
+    "corp", "corporation", "inc", "ltd", "limited", "plc", "group", "holdings", "holdings", "co",
+    "january", "february", "march", "april", "may", "june", "july", "august", "september",
+    "october", "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
 })
 
 
@@ -62,7 +81,7 @@ class Firecrawl(Adapter):
         self.mcp_tools = tuple(tools) if tools else None
 
     def _make_mcp(self) -> FirecrawlMcp:
-        return FirecrawlMcp.from_env(tools=self.mcp_tools)
+        return FirecrawlMcp.from_env(tools=self.mcp_tools, shared=True)
 
     def search_request(self, query, max_results):
         body: dict[str, Any] = {"query": query, "limit": max_results}
@@ -90,9 +109,10 @@ class Firecrawl(Adapter):
                     objective: str | None = None) -> VendorCall:
         """Single-query MCP search used by warm-up and live-lookup (`live=True`).
 
-        Calls `firecrawl_search` over the hosted MCP session. When `live=True`, also reads the live structured
-        equity quote from Alexandria (`finance-yahoo-com/equities/quote`) when a ticker can be resolved from the
-        query or returned URLs, placing the quote card ahead of web hits and billing exact reported credits.
+        Reuses the shared initialized MCP session so `live_collect` avoids repeating 3 handshake RPCs per item, while
+        including any actual handshake latency honestly in `latency_ms`. When `live=True`, also reads the live
+        structured equity quote from Alexandria (`finance-yahoo-com/equities/quote`) when a ticker can be resolved
+        from explicit ticker wordings or verified quote URLs, placing the quote card ahead of web hits.
         """
         args = {"query": query, "limit": max_results, "objective": objective or query}
         try:
@@ -111,29 +131,29 @@ class Firecrawl(Adapter):
                 hits=[],
             )
 
+        search_handshake = int(getattr(search_call, "handshake_ms", 0) or 0)
         if search_call.is_error:
             return VendorCall(
                 status="error",
-                latency_ms=search_call.total_ms,
+                latency_ms=search_call.total_ms + search_handshake,
                 raw_request={"tool": "firecrawl_search", "arguments": args},
                 raw_response=search_call.raw,
                 error=search_call.error,
                 attempts=[{"attempt": search_call.attempts, "status_code": search_call.http_status or None,
-                           "latency_ms": search_call.latency_ms, "connect_ms": search_call.connect_ms}],
+                           "latency_ms": search_call.latency_ms + search_handshake, "connect_ms": search_call.connect_ms}],
                 cost_usd=0.0,
                 hits=[],
             )
 
-        payload = _parse_mcp_json(search_call.text, search_call.raw)
-        web_hits = _parse_mcp_search_hits(payload, max_results)
-        dates = result_dates(payload)
-        for h in web_hits:
-            if dates.get(h.get("url")):
-                h["published"] = dates[h["url"]]
+        payload = parse_mcp_json(search_call.text, search_call.raw)
+        web_hits = parse_mcp_search_hits(search_call.text, search_call.raw, max_results)
 
-        total_credits = extract_mcp_credits(search_call.text, "firecrawl_search", raw=search_call.raw)
-        total_latency_ms = search_call.latency_ms
-        total_elapsed_ms = search_call.total_ms
+        search_credits, _ = extract_mcp_credits_detail(
+            search_call.text, "firecrawl_search", raw=search_call.raw, arguments=args,
+        )
+        total_credits: float | None = search_credits if search_credits is not None else 0.0
+        total_latency_ms = search_call.latency_ms + search_handshake
+        total_elapsed_ms = search_call.total_ms + search_handshake
         total_connect_ms = search_call.connect_ms
         raw_response: Any = payload if payload else search_call.raw
         hits = web_hits
@@ -150,17 +170,25 @@ class Firecrawl(Adapter):
                     "objective": objective or query,
                 }
                 quote_call = mcp.call("alexandria_library_read", quote_args)
-                total_latency_ms += quote_call.latency_ms
-                total_elapsed_ms += quote_call.total_ms
+                quote_handshake = int(getattr(quote_call, "handshake_ms", 0) or 0)
+                total_latency_ms += quote_call.latency_ms + quote_handshake
+                total_elapsed_ms += quote_call.total_ms + quote_handshake
                 total_connect_ms += quote_call.connect_ms
                 if not quote_call.is_error:
-                    quote_payload = _parse_mcp_json(quote_call.text, quote_call.raw)
+                    quote_payload = parse_mcp_json(quote_call.text, quote_call.raw)
                     cards = alexandria_quote_hits(quote_payload)
                     if cards:
                         hits = cards + web_hits
-                    total_credits += extract_mcp_credits(quote_call.text, "alexandria_library_read", raw=quote_call.raw)
+                    quote_credits, _ = extract_mcp_credits_detail(
+                        quote_call.text, "alexandria_library_read", raw=quote_call.raw, arguments=quote_args,
+                    )
+                    if quote_credits is None:
+                        total_credits = None
+                    elif total_credits is not None:
+                        total_credits += quote_credits
                     raw_response = {"search": payload, "alexandria_quote": quote_payload}
 
+        cost_usd = round(total_credits * self.usd_per_credit, 6) if total_credits is not None else None
         return VendorCall(
             status="ok",
             latency_ms=total_elapsed_ms,
@@ -169,7 +197,7 @@ class Firecrawl(Adapter):
             error=None,
             attempts=[{"attempt": search_call.attempts, "status_code": search_call.http_status or None,
                        "latency_ms": total_latency_ms, "connect_ms": total_connect_ms}],
-            cost_usd=round(total_credits * self.usd_per_credit, 6),
+            cost_usd=cost_usd,
             hits=hits,
         )
 
@@ -184,7 +212,7 @@ class Firecrawl(Adapter):
         return item.get("markdown") or "", meta.get("sourceURL") or url, meta.get("title") or ""
 
 
-def _parse_mcp_json(text: str, raw: Any) -> dict[str, Any]:
+def parse_mcp_json(text: str, raw: Any) -> dict[str, Any]:
     try:
         parsed = json.loads(text)
         if isinstance(parsed, dict):
@@ -196,25 +224,82 @@ def _parse_mcp_json(text: str, raw: Any) -> dict[str, Any]:
     return {}
 
 
-def _parse_mcp_search_hits(payload: dict[str, Any], max_results: int) -> list[dict[str, Any]]:
+def parse_mcp_search_hits(text: str, raw: Any, max_results: int) -> list[dict[str, Any]]:
+    """Parse MCP `firecrawl_search` output into OpenFinSearch hit dicts with publication dates attached."""
+    payload = parse_mcp_json(text, raw)
     data = payload.get("data") or {}
     rows = (data.get("web") or data.get("results") or []) if isinstance(data, dict) else data
     web = dedupe([hit(i.get("url") or i.get("link"), i.get("title"), i.get("description") or i.get("snippet"))
                   for i in rows or [] if isinstance(i, dict)], max_results)
-    if isinstance(data, dict) and data.get("additionalResults"):
-        return additional_hits(data.get("additionalResults")) + web
-    return web
+    hits = (additional_hits(data.get("additionalResults")) + web) if (isinstance(data, dict) and data.get("additionalResults")) else web
+    dates = result_dates(payload)
+    for h in hits:
+        if dates.get(h.get("url")):
+            h["published"] = dates[h["url"]]
+    return hits
+
+
+def parse_alexandria_hits(text: str, raw: Any) -> list[dict[str, Any]]:
+    """Extract compact hit entries from an `alexandria_library_read` reply for `SearchRecord.hits`."""
+    payload = parse_mcp_json(text, raw)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    entries = data.get("alexandria") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or entry.get("error"):
+            continue
+        provider = str(entry.get("provider") or "alexandria")
+        capability = str(entry.get("capability") or "read")
+        body = entry.get("data") if entry.get("data") is not None else entry.get("records")
+        url = ""
+        if isinstance(body, dict):
+            url = str(body.get("source_url") or body.get("url") or "").strip()
+        if not url:
+            url = f"{ALEXANDRIA_CARD_URL}/{provider}/{capability}/{i}"
+        snippet = json.dumps(body, ensure_ascii=False)[:1000] if body is not None else ""
+        out.append(hit(url, f"{provider}/{capability}", snippet,
+                       {"source": "alexandria", "provider": provider, "capability": capability}))
+    return out
 
 
 def _normalize_ticker(raw: str) -> str | None:
-    sym = raw.strip().upper().replace(".", "-")
-    if not sym or sym in _NON_TICKERS:
+    sym = raw.strip().upper()
+    if not sym or sym in _EXPLICIT_NON_TICKERS or _OPTION_SYMBOL.search(sym):
         return None
+    # Convert only US single-letter share-class dots (e.g. BRK.B -> BRK-B); keep exchange suffixes (MC.PA, 1211.HK, 7203.T).
+    sym = _US_SHARE_CLASS_DOT.sub(r"\1-\2", sym)
     return sym
 
 
+def _company_tokens(query: str) -> set[str]:
+    """Meaningful lower-case company-name tokens in a `{name}`-only live-lookup query."""
+    tokens: set[str] = set()
+    for tok in re.findall(r"[A-Za-z][A-Za-z0-9&'-]*", query or ""):
+        low = tok.lower()
+        if len(low) >= 2 and low not in _QUERY_STOP_WORDS and not low.isdigit():
+            tokens.add(low)
+    return tokens
+
+
+def _hit_matches_company(h: dict[str, Any], company_tokens: set[str], symbol: str) -> bool:
+    if not company_tokens:
+        return False
+    raw_text = str(h.get("title") or "").strip() or str(h.get("snippet") or "")
+    # Strip the parenthesized ticker symbol (e.g. "(BYD)" in "Boyd Gaming Corporation (BYD)") so a ticker
+    # collision cannot masquerade as a company-name match.
+    cleaned = re.sub(rf"\(\s*{re.escape(symbol)}\s*\)", " ", raw_text, flags=re.IGNORECASE).lower()
+    return any(re.search(rf"\b{re.escape(tok)}\b", cleaned) for tok in company_tokens)
+
+
 def extract_ticker(query: str, web_hits: list[dict[str, Any]] | None = None) -> str | None:
-    """Resolve an equity ticker symbol from a live-lookup query or its returned quote URLs."""
+    """Resolve an equity ticker symbol from explicit ticker wordings or verified quote URLs in `web_hits`.
+
+    Never matches a bare leading uppercase word (`BYD Company`, `TSMC ...`, `LVMH ...`), preventing wrong-ticker
+    collisions. On `{name}`-only wordings, resolves a ticker only from Yahoo Finance / StockAnalysis quote URLs
+    whose hit title or snippet matches a company-name token from the query.
+    """
     q = (query or "").strip()
     if m := _PAREN_TICKER.search(q):
         if sym := _normalize_ticker(m.group(1)):
@@ -222,14 +307,19 @@ def extract_ticker(query: str, web_hits: list[dict[str, Any]] | None = None) -> 
     if m := _WHAT_DID_TICKER.search(q):
         if sym := _normalize_ticker(m.group(1)):
             return sym
-    if m := _LEADING_TICKER.match(q):
+    if m := _EXPLICIT_SLOT_TICKER.match(q):
         if sym := _normalize_ticker(m.group(1)):
             return sym
+
+    tokens = _company_tokens(q)
     for h in web_hits or []:
         url = str(h.get("url") or "")
         for pat in (_YAHOO_QUOTE_URL, _STOCKANALYSIS_URL):
             if m := pat.search(url):
-                if sym := _normalize_ticker(m.group(1)):
+                raw_sym = m.group(1)
+                if not _hit_matches_company(h, tokens, raw_sym):
+                    continue
+                if sym := _normalize_ticker(raw_sym):
                     return sym
     return None
 

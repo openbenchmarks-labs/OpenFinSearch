@@ -7,19 +7,27 @@ is enabled), and the Alexandria data library (`alexandria_library_search` for fr
 
 Transport reuses `harness.search_api.session_for` and `connect_ms()` so persistent connections stay pooled across
 threads and DNS/TCP/TLS setup is excluded from tool latency just like every other adapter in OpenFinSearch.
+Shared initialized sessions cache immutable `tools/list` specs and server instructions across concurrent workers,
+reconnecting automatically only on session expiry.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import logging
+import math
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import search_api
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_URL = "https://mcp.firecrawl.dev/v2/mcp"
 # The core Scout + Alexandria tool set for financial research: web search, page scrape (search_fetch mode only),
@@ -33,16 +41,12 @@ DEFAULT_TOOLS = (
 # Catalogue browsing returns contracts, not data, and is free; it is not charged against the search budget.
 FREE_TOOLS = ("alexandria_library_search",)
 FETCH_TOOLS = ("firecrawl_scrape",)
+# Paid variable-cost tools whose pricing depends on the provider/capability called; missing credits must be flagged.
+VARIABLE_PAID_TOOLS = ("alexandria_library_read",)
 PROTOCOL_VERSION = "2025-03-26"
 MAX_TOOL_DESCRIPTION = 1024  # OpenAI function-tool description limit
 MCP_RESULT_CHARS = 32_000
 
-_MCP_FALLBACK_CREDITS = {
-    "firecrawl_search": 2.0,
-    "firecrawl_scrape": 1.0,
-    "alexandria_library_search": 0.0,
-    "alexandria_library_read": 0.0,
-}
 _MCP_CREDIT_KEYS = ("creditsCost", "creditsUsed", "credits_used", "credits")
 _MCP_CREDIT_ERROR_PHRASES = (
     "insufficient credits",
@@ -57,6 +61,22 @@ _MCP_AUTH_ERROR_PHRASES = (
     "revoked",
     "unauthorized",
 )
+_SESSION_EXPIRED_PHRASES = (
+    "session not found",
+    "invalid session",
+    "session expired",
+    "unknown session",
+    "mcp-session-id",
+)
+
+_SHARED_SESSIONS: dict[tuple[str, str, tuple[str, ...]], "FirecrawlMcp"] = {}
+_SHARED_SESSIONS_LOCK = threading.Lock()
+
+
+def clear_shared_sessions() -> None:
+    """Clear process-wide shared MCP sessions (intended for tests)."""
+    with _SHARED_SESSIONS_LOCK:
+        _SHARED_SESSIONS.clear()
 
 
 class McpConnectionError(RuntimeError):
@@ -143,8 +163,34 @@ def _extract_credits_from_obj(parsed: Any) -> float | None:
     return None
 
 
-def extract_mcp_credits(text: str, tool_name: str, raw: Any = None) -> float:
-    """Read exact Firecrawl credits reported in an MCP tool reply, falling back to list defaults."""
+def _search_fallback_credits(arguments: dict[str, Any] | None) -> float:
+    """Fallback credits for `firecrawl_search` when a reply omits `creditsUsed`: ceil(limit / 10) * 2."""
+    raw_limit = arguments.get("limit") if isinstance(arguments, dict) else None
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, (int, float)) or raw_limit <= 0:
+        limit = 10
+    else:
+        limit = int(raw_limit)
+    return float(math.ceil(limit / 10) * 2)
+
+
+def extract_mcp_credits_detail(
+    text: str,
+    tool_name: str,
+    raw: Any = None,
+    arguments: dict[str, Any] | None = None,
+) -> tuple[float | None, bool]:
+    """Read exact Firecrawl credits reported in an MCP tool reply.
+
+    Returns `(credits, reported)`:
+    - `reported=True` when credits came directly from the server payload (`text` JSON or `raw["structuredContent"]`).
+    - For free tools (`alexandria_library_search`), returns `(0.0, True)`.
+    - For fixed-rate tools (`firecrawl_search`, `firecrawl_scrape`), falls back to list credits
+      (`ceil(limit / 10) * 2` for search, `1.0` for scrape) with `reported=False`.
+    - For paid variable tools (`alexandria_library_read`), never silently substitutes `0.0`: returns `(None, False)`
+      and logs a warning so callers can flag missing billing metadata.
+    """
+    if tool_name in FREE_TOOLS:
+        return 0.0, True
     candidates: list[Any] = []
     try:
         candidates.append(json.loads(text))
@@ -155,8 +201,34 @@ def extract_mcp_credits(text: str, tool_name: str, raw: Any = None) -> float:
     for parsed in candidates:
         found = _extract_credits_from_obj(parsed)
         if found is not None:
-            return found
-    return _MCP_FALLBACK_CREDITS.get(tool_name, 0.0)
+            return found, True
+    if tool_name == "firecrawl_search":
+        return _search_fallback_credits(arguments), False
+    if tool_name == "firecrawl_scrape":
+        return 1.0, False
+    if tool_name in VARIABLE_PAID_TOOLS:
+        logger.warning("Firecrawl MCP tool %s returned no reported credits; cost cannot be verified", tool_name)
+        return None, False
+    return 0.0, False
+
+
+def extract_mcp_credits(
+    text: str,
+    tool_name: str,
+    raw: Any = None,
+    arguments: dict[str, Any] | None = None,
+) -> float | None:
+    """Read exact Firecrawl credits reported in an MCP tool reply, or None for variable paid tools missing credits."""
+    credits, _ = extract_mcp_credits_detail(text, tool_name, raw=raw, arguments=arguments)
+    return credits
+
+
+def _is_session_expired(status: int, reply: dict[str, Any]) -> bool:
+    if status == 404:
+        return True
+    err = reply.get("error")
+    msg = (err.get("message") if isinstance(err, dict) else str(err or "")).lower()
+    return any(phrase in msg for phrase in _SESSION_EXPIRED_PHRASES)
 
 
 @dataclass
@@ -172,6 +244,7 @@ class McpCall:
     total_ms: int = 0
     attempts: int = 1
     connect_ms: int = 0
+    handshake_ms: int = 0
 
 
 @dataclass
@@ -188,14 +261,37 @@ class FirecrawlMcp:
     sleep_fn: Callable[[float], None] = time.sleep
     _specs: list[dict[str, Any]] = field(default_factory=list)
     _next_id: int = 0
+    _connect_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _id_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @classmethod
-    def from_env(cls, tools: tuple[str, ...] | list[str] | None = None, **kwargs: Any) -> "FirecrawlMcp":
+    def from_env(
+        cls,
+        tools: tuple[str, ...] | list[str] | None = None,
+        *,
+        shared: bool = True,
+        **kwargs: Any,
+    ) -> "FirecrawlMcp":
         key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
         if not key:
             raise RuntimeError("FIRECRAWL_API_KEY is not set")
         url = (os.environ.get("FIRECRAWL_MCP_URL") or DEFAULT_URL).strip()
-        return cls(api_key=key, url=url, tools=tuple(tools or DEFAULT_TOOLS), **kwargs)
+        tool_tuple = tuple(tools or DEFAULT_TOOLS)
+        if not shared or kwargs:
+            return cls(api_key=key, url=url, tools=tool_tuple, **kwargs)
+        key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        cache_key = (url, key_hash, tool_tuple)
+        with _SHARED_SESSIONS_LOCK:
+            client = _SHARED_SESSIONS.get(cache_key)
+            if client is None:
+                client = cls(api_key=key, url=url, tools=tool_tuple)
+                _SHARED_SESSIONS[cache_key] = client
+            return client
+
+    def _alloc_id(self) -> int:
+        with self._id_lock:
+            self._next_id += 1
+            return self._next_id
 
     # ---- transport -------------------------------------------------------------------------------------------
     def _post_once(self, body: dict[str, Any]) -> tuple[int, list[dict[str, Any]], int, int, str | None]:
@@ -205,8 +301,9 @@ class FirecrawlMcp:
             "Authorization": f"Bearer {self.api_key}",
             "MCP-Protocol-Version": PROTOCOL_VERSION,
         }
-        if self.session_id:
-            headers["Mcp-Session-Id"] = self.session_id
+        sid = self.session_id
+        if sid:
+            headers["Mcp-Session-Id"] = sid
         req_fn = self.request_fn or search_api.session_for(self.url).request
         connect_before = search_api.connect_ms()
         t0 = time.perf_counter()
@@ -215,9 +312,9 @@ class FirecrawlMcp:
             setup = search_api.connect_ms() - connect_before
             latency = max(0, round((time.perf_counter() - t0) * 1000 - setup))
             status = int(resp.status_code)
-            sid = resp.headers.get("Mcp-Session-Id") if hasattr(resp, "headers") and resp.headers else None
-            if sid:
-                self.session_id = sid
+            resp_sid = resp.headers.get("Mcp-Session-Id") if hasattr(resp, "headers") and resp.headers else None
+            if resp_sid:
+                self.session_id = resp_sid
             raw = str(getattr(resp, "text", "") or "")
         except Exception as exc:  # noqa: BLE001
             setup = search_api.connect_ms() - connect_before
@@ -228,17 +325,22 @@ class FirecrawlMcp:
             return status, [{"error": {"message": raw[:800]}}], latency, round(setup), None
 
         messages: list[dict[str, Any]] = []
-        for line in raw.splitlines():
+        # Split strictly on ASCII LF after CRLF normalization — never str.splitlines(), which breaks JSON strings
+        # containing Unicode line/paragraph separators (U+2028 / U+2029).
+        has_sse_data = False
+        for line in raw.replace("\r\n", "\n").split("\n"):
             if line.startswith("data:"):
+                has_sse_data = True
                 payload = line[5:].strip()
-                if payload:
-                    try:
-                        parsed = json.loads(payload)
-                        if isinstance(parsed, dict):
-                            messages.append(parsed)
-                    except json.JSONDecodeError:
-                        pass
-        if not messages and raw.strip():
+                if not payload or payload == "[DONE]":
+                    continue
+                try:
+                    parsed = json.loads(payload)
+                    if isinstance(parsed, dict):
+                        messages.append(parsed)
+                except json.JSONDecodeError:
+                    continue
+        if not messages and not has_sse_data and raw.strip():
             try:
                 parsed = json.loads(raw)
                 messages = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
@@ -251,8 +353,7 @@ class FirecrawlMcp:
 
         Returns (http_status, reply_dict, last_latency_ms, total_ms, attempts, last_connect_ms).
         """
-        self._next_id += 1
-        req_id = self._next_id
+        req_id = self._alloc_id()
         body = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
         connect_start = search_api.connect_ms()
         started = time.perf_counter()
@@ -287,44 +388,65 @@ class FirecrawlMcp:
         total_ms = max(0, round((time.perf_counter() - started) * 1000 - (search_api.connect_ms() - connect_start)))
         return last_status, last_reply, last_latency, total_ms, attempts, last_connect
 
-    def connect(self) -> None:
-        if self._specs:
-            return
-        status, reply, latency, _total, _attempts, _conn = self._rpc("initialize", {
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "openbenchmarks-openfinsearch", "version": "1"},
-        })
-        if "result" not in reply:
-            msg = (reply.get("error") or {}).get("message") or str(reply)[:800]
-            raise McpConnectionError(_format_mcp_error(status, f"MCP initialize failed: {msg}"),
-                                     http_status=status, latency_ms=latency)
-        self.instructions = str(reply["result"].get("instructions") or "")
-        self._post_once({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        status, reply, latency, _total, _attempts, _conn = self._rpc("tools/list")
-        if "result" not in reply:
-            msg = (reply.get("error") or {}).get("message") or str(reply)[:800]
-            raise McpConnectionError(_format_mcp_error(status, f"MCP tools/list failed: {msg}"),
-                                     http_status=status, latency_ms=latency)
-        listed = {tool["name"]: tool for tool in reply["result"].get("tools", []) if isinstance(tool, dict) and tool.get("name")}
-        missing = [name for name in self.tools if name not in listed]
-        if missing:
-            # Firecrawl MCP serves a short keyless tool list (no Alexandria tools) on HTTP 200 when a key is invalid
-            # or lacks Alexandria access. Mark that as HTTP 401 so error classification treats it as an account error.
-            auth_missing = any(name.startswith("alexandria_") for name in missing)
-            prefix = "HTTP 401: " if auth_missing and status < 400 else ""
-            err = f"{prefix}MCP server does not list {missing}; listed: {sorted(listed)}"
-            raise McpConnectionError(_format_mcp_error(status, err) if not prefix else err,
-                                     http_status=401 if auth_missing and status < 400 else status,
-                                     latency_ms=latency)
-        self._specs = [listed[name] for name in self.tools]
+    def connect(self, *, force: bool = False) -> int:
+        """Ensure the MCP session is initialized and `tools/list` is cached.
+
+        Thread-safe single-flight initialization. Returns the handshake latency in ms performed during this call
+        (`0` when reusing an already-initialized session).
+        """
+        if self._specs and not force:
+            return 0
+        with self._connect_lock:
+            if self._specs and not force:
+                return 0
+            if force:
+                self.session_id = None
+                self._specs = []
+            handshake_ms = 0
+            status, reply, latency, _total, _attempts, _conn = self._rpc("initialize", {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "openbenchmarks-openfinsearch", "version": "1"},
+            })
+            handshake_ms += latency
+            if "result" not in reply:
+                msg = (reply.get("error") or {}).get("message") or str(reply)[:800]
+                raise McpConnectionError(_format_mcp_error(status, f"MCP initialize failed: {msg}"),
+                                         http_status=status, latency_ms=handshake_ms)
+            self.instructions = str(reply["result"].get("instructions") or "")
+            _, _, notif_lat, _, _ = self._post_once({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            handshake_ms += notif_lat
+            status, reply, latency, _total, _attempts, _conn = self._rpc("tools/list")
+            handshake_ms += latency
+            if "result" not in reply:
+                msg = (reply.get("error") or {}).get("message") or str(reply)[:800]
+                raise McpConnectionError(_format_mcp_error(status, f"MCP tools/list failed: {msg}"),
+                                         http_status=status, latency_ms=handshake_ms)
+            listed = {
+                tool["name"]: tool
+                for tool in reply["result"].get("tools", [])
+                if isinstance(tool, dict) and tool.get("name")
+            }
+            missing = [name for name in self.tools if name not in listed]
+            if missing:
+                # Firecrawl MCP serves a short keyless tool list (no Alexandria tools) on HTTP 200 when a key is
+                # invalid or lacks Alexandria access. Mark as HTTP 401 so error classification treats it as `account`.
+                auth_missing = any(name.startswith("alexandria_") for name in missing)
+                prefix = "HTTP 401: " if auth_missing and status < 400 else ""
+                err = f"{prefix}MCP server does not list {missing}; listed: {sorted(listed)}"
+                raise McpConnectionError(_format_mcp_error(status, err) if not prefix else err,
+                                         http_status=401 if auth_missing and status < 400 else status,
+                                         latency_ms=handshake_ms)
+            self._specs = [listed[name] for name in self.tools]
+            return handshake_ms
 
     # ---- what the model sees ---------------------------------------------------------------------------------
-    def tool_specs(self, *, allow_fetch: bool = True) -> list[dict[str, Any]]:
+    def tool_specs(self, *, allow_fetch: bool = True, max_results: int | None = None) -> list[dict[str, Any]]:
         """OpenAI Responses function tools built from the server's own tool names, descriptions and input schemas.
 
         When `allow_fetch` is False (OpenFinSearch `--mode search` and `live-filings`), `firecrawl_scrape` is omitted
         and `scrapeOptions` is stripped from `firecrawl_search` so page fetching stays strictly disabled.
+        When `max_results` is given, `firecrawl_search`'s `limit` schema maximum is capped to `max_results`.
         """
         self.connect()
         out = []
@@ -334,10 +456,13 @@ class FirecrawlMcp:
             description, _ = _split_description(_normalize_description(spec))
             parameters = copy.deepcopy(spec.get("inputSchema") or {"type": "object", "properties": {}})
             parameters.pop("$schema", None)
-            if not allow_fetch and spec["name"] == "firecrawl_search":
+            if spec["name"] == "firecrawl_search":
                 props = parameters.get("properties")
                 if isinstance(props, dict):
-                    props.pop("scrapeOptions", None)
+                    if not allow_fetch:
+                        props.pop("scrapeOptions", None)
+                    if max_results is not None and isinstance(props.get("limit"), dict):
+                        props["limit"]["maximum"] = int(max_results)
             out.append({
                 "type": "function",
                 "name": spec["name"],
@@ -373,18 +498,27 @@ class FirecrawlMcp:
 
     # ---- calls -----------------------------------------------------------------------------------------------
     def call(self, name: str, arguments: dict[str, Any]) -> McpCall:
-        self.connect()
+        handshake_ms = self.connect()
         if name not in self.tools:
-            return McpCall(name, arguments, "", True, 0, 0, error=f"unknown tool {name}")
+            return McpCall(name, arguments, "", True, 0, 0, error=f"unknown tool {name}", handshake_ms=handshake_ms)
         status, reply, latency, total_ms, attempts, conn_ms = self._rpc(
             "tools/call", {"name": name, "arguments": arguments}
         )
+        # Reconnect once if a cached session expired server-side (HTTP 404 or session-expired error)
+        if "result" not in reply and self.session_id and _is_session_expired(status, reply):
+            handshake_ms += self.connect(force=True)
+            status, reply, latency, retry_total, retry_attempts, conn_ms = self._rpc(
+                "tools/call", {"name": name, "arguments": arguments}
+            )
+            total_ms += retry_total
+            attempts += retry_attempts
+
         if "result" not in reply:
             message = (reply.get("error") or {}).get("message") or str(reply)[:800]
             return McpCall(
                 name, arguments, "", True, status, latency,
                 error=_format_mcp_error(status, message),
-                total_ms=total_ms, attempts=attempts, connect_ms=conn_ms,
+                total_ms=total_ms, attempts=attempts, connect_ms=conn_ms, handshake_ms=handshake_ms,
             )
         result = reply["result"]
         parts = [c.get("text", "") for c in result.get("content", []) if isinstance(c, dict) and c.get("type") == "text"]
@@ -395,7 +529,7 @@ class FirecrawlMcp:
         err = _format_mcp_error(status, text, is_tool_error=True) if is_error else None
         return McpCall(
             name, arguments, text, is_error, status, latency,
-            error=err, raw=result, total_ms=total_ms, attempts=attempts, connect_ms=conn_ms,
+            error=err, raw=result, total_ms=total_ms, attempts=attempts, connect_ms=conn_ms, handshake_ms=handshake_ms,
         )
 
 
