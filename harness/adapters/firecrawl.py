@@ -37,7 +37,7 @@ _ET = ZoneInfo("America/New_York")
 # Explicit ticker symbols: US/intl equities such as AAPL, A, ON, BRK.B, BRK-B, MC.PA, 1211.HK, 7203.T.
 _TICKER_RE = r"(?:[A-Z]{1,5}(?:[.-][A-Z]{1,4})?|\d{1,5}\.[A-Z]{1,4})"
 _PAREN_TICKER = re.compile(rf"\(({_TICKER_RE})\)")
-_WHAT_DID_TICKER = re.compile(rf"\bwhat did ({_TICKER_RE}) close\b")
+_WHAT_DID_TICKER = re.compile(rf"\b[Ww]hat did ({_TICKER_RE}) close\b")
 # Strictly anchored to the explicit `{ticker}` wordings in harness/live_collect.py (`WORDINGS[0, 2, 5]`), never
 # matching `{name}`-only wordings (`{name} share price close ...`, `{name} stock closing price ...`, `BYD Company ...`).
 _EXPLICIT_SLOT_TICKER = re.compile(rf"^({_TICKER_RE})\s+(?:closing price|stock price at close|close)\b")

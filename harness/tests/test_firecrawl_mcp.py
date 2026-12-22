@@ -122,7 +122,8 @@ def test_firecrawl_mcp_registered_alongside_firecrawl():
     assert live_collect.limit_for("firecrawl_mcp") is live_collect.limit_for("firecrawl")
 
 
-def test_mcp_transport_sse_retries_limit_cap_and_session_header():
+def test_mcp_transport_sse_retries_limit_cap_and_session_header(monkeypatch):
+    monkeypatch.delenv("FIRECRAWL_MCP_INSTRUCTIONS", raising=False)
     sent_headers = []
     replies = [
         NS(status_code=200, headers={"Mcp-Session-Id": "sess-1"},
@@ -163,6 +164,9 @@ def test_mcp_transport_sse_retries_limit_cap_and_session_header():
     assert "firecrawl_scrape" in [s["name"] for s in specs_fetch]
     assert "scrapeOptions" in specs_fetch[0]["parameters"]["properties"]
     assert specs_fetch[0]["parameters"]["properties"]["limit"]["maximum"] == 100
+    # Default FIRECRAWL_MCP_INSTRUCTIONS="0" omits server initialize instructions; opt-in via "1" includes them.
+    assert mcp.system_instructions(allow_fetch=False) == ""
+    monkeypatch.setenv("FIRECRAWL_MCP_INSTRUCTIONS", "1")
     assert mcp.system_instructions(allow_fetch=False) == "Use Alexandria first."
 
     res = mcp.call("firecrawl_search", {"query": "AAPL 10-K", "objective": "Find AAPL 10-K"})
@@ -267,7 +271,8 @@ def test_shared_session_single_flight_handshake_and_session_expiry_reconnect(mon
     clear_shared_sessions()
 
 
-def test_long_tool_descriptions_respect_1024_cap_and_preserve_tail():
+def test_long_tool_descriptions_respect_1024_cap_and_preserve_tail(monkeypatch):
+    monkeypatch.delenv("FIRECRAWL_MCP_INSTRUCTIONS", raising=False)
     tail_marker = "Authenticated search combines web results and Alexandria provider matches."
     long_desc = ("Financial web search guidance. " * 45) + tail_marker
     assert len(long_desc) > MAX_TOOL_DESCRIPTION
@@ -285,14 +290,22 @@ def test_long_tool_descriptions_respect_1024_cap_and_preserve_tail():
     assert specs[0]["description"].endswith("…")
     assert tail_marker not in specs[0]["description"]
 
+    # Default ("0"): omit server initialize instructions, but ALWAYS preserve clipped tool-description tails
     instructions = mcp.system_instructions(allow_fetch=False)
-    assert "Base server instructions." in instructions
+    assert "Base server instructions." not in instructions
     assert "firecrawl_search (continued):" in instructions
     assert tail_marker in instructions
     assert "FETCH_TAIL" not in instructions
 
     instructions_with_fetch = mcp.system_instructions(allow_fetch=True)
     assert "FETCH_TAIL" in instructions_with_fetch
+
+    # Opt-in ("1"): include both server initialize instructions and clipped tails
+    monkeypatch.setenv("FIRECRAWL_MCP_INSTRUCTIONS", "1")
+    instructions_opt_in = mcp.system_instructions(allow_fetch=False)
+    assert "Base server instructions." in instructions_opt_in
+    assert "firecrawl_search (continued):" in instructions_opt_in
+    assert tail_marker in instructions_opt_in
 
 
 def test_extract_mcp_credits_covers_all_response_shapes_and_c6_fallbacks(caplog):
@@ -544,6 +557,10 @@ def test_extract_ticker_fixes_byd_tsmc_lvmh_collisions_and_allows_a_and_on():
     assert extract_ticker("Berkshire Hathaway (BRK.B) stock close October 7, 2026") == "BRK-B"
     assert extract_ticker("BRK-B stock price at close October 7, 2026") == "BRK-B"
     assert extract_ticker("what did NVDA close at on October 7, 2026") == "NVDA"
+    assert extract_ticker("What did AAPL close at on 2026-12-21?") == "AAPL"
+    assert extract_ticker("What did BRK.B close at on 2026-12-21?") == "BRK-B"
+    assert extract_ticker("What did ON close at on 2026-12-21?") == "ON"
+    assert extract_ticker("What did apple close at on 2026-12-21?") is None
     assert extract_ticker("EQT close October 7, 2026") == "EQT"
     assert extract_ticker("Agilent Technologies (A) stock close October 7, 2026") == "A"
     assert extract_ticker("what did A close at on October 7, 2026") == "A"

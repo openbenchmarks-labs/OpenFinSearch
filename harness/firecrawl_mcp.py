@@ -473,12 +473,12 @@ class FirecrawlMcp:
         return out
 
     def system_instructions(self, *, allow_fetch: bool = True) -> str:
-        """The server's instructions for the model, plus any tool-description tail clipped by OpenAI's 1,024-char
-        limit. `FIRECRAWL_MCP_INSTRUCTIONS=0` omits them (an ablation knob, not a setup)."""
+        """Return any tool-description tail clipped by OpenAI's 1,024-char limit, plus the server's `initialize`
+        instructions only when `FIRECRAWL_MCP_INSTRUCTIONS=1` is explicitly enabled (default `"0"`)."""
         self.connect()
-        if os.environ.get("FIRECRAWL_MCP_INSTRUCTIONS") == "0":
-            return ""
-        parts = [self.instructions] if self.instructions else []
+        parts: list[str] = []
+        if os.environ.get("FIRECRAWL_MCP_INSTRUCTIONS", "0") == "1" and self.instructions:
+            parts.append(self.instructions)
         overflow: list[str] = []
         for spec in self._specs:
             if spec["name"] in FETCH_TOOLS and not allow_fetch:
