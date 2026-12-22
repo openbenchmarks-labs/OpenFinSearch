@@ -134,7 +134,13 @@ def test_mcp_transport_sse_retries_limit_cap_and_session_header(monkeypatch):
             "result": {"tools": [
                 {"name": "firecrawl_search", "description": "Web search", "inputSchema": {
                     "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
-                    "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "maximum": 100}, "scrapeOptions": {"type": "object"}},
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer", "maximum": 100},
+                        "categories": {"type": "array", "items": {"type": "string"}},
+                        "lane": {"type": "string", "enum": ["instant", "ultra"]},
+                        "scrapeOptions": {"type": "object"},
+                    },
                 }},
                 {"name": "firecrawl_scrape", "description": "Scrape URL", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}},
                 {"name": "alexandria_library_search", "description": "Browse catalogue", "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}}},
@@ -158,12 +164,16 @@ def test_mcp_transport_sse_retries_limit_cap_and_session_header(monkeypatch):
     assert [s["name"] for s in specs_search] == ["firecrawl_search", "alexandria_library_search", "alexandria_library_read"]
     assert "$schema" not in specs_search[0]["parameters"]
     assert "scrapeOptions" not in specs_search[0]["parameters"]["properties"]
-    assert specs_search[0]["parameters"]["properties"]["limit"]["maximum"] == 10
-    # Cached server specs remain intact when allow_fetch=True is requested later
+    assert "limit" not in specs_search[0]["parameters"]["properties"]
+    assert "categories" not in specs_search[0]["parameters"]["properties"]
+    assert "lane" not in specs_search[0]["parameters"]["properties"]
+    # Cached server specs remain intact when allow_fetch=True is requested later (categories/lane still stripped)
     specs_fetch = mcp.tool_specs(allow_fetch=True)
     assert "firecrawl_scrape" in [s["name"] for s in specs_fetch]
     assert "scrapeOptions" in specs_fetch[0]["parameters"]["properties"]
-    assert specs_fetch[0]["parameters"]["properties"]["limit"]["maximum"] == 100
+    assert "limit" in specs_fetch[0]["parameters"]["properties"]
+    assert "categories" not in specs_fetch[0]["parameters"]["properties"]
+    assert "lane" not in specs_fetch[0]["parameters"]["properties"]
     # Default FIRECRAWL_MCP_INSTRUCTIONS="0" omits server initialize instructions; opt-in via "1" includes them.
     assert mcp.system_instructions(allow_fetch=False) == ""
     monkeypatch.setenv("FIRECRAWL_MCP_INSTRUCTIONS", "1")
@@ -457,8 +467,10 @@ def test_run_mcp_clamps_high_limit_and_tight_free_lookup_cap_on_1_search_track()
             {"provider": "sec-gov", "capability": "filings/filings"},
             {"provider": "sec-gov", "capability": "filings/sections"},
         ], "objective": "Read filing"}, "c4")],
-        # firecrawl_search with limit=100 -> clamped to 10
-        [_fn_call("firecrawl_search", {"query": "Acme 8-K", "limit": 100, "objective": "Find 8-K"}, "c5")],
+        # firecrawl_search with limit=100, categories, and lane -> limit pinned to 10; categories/lane stripped
+        [_fn_call("firecrawl_search", {
+            "query": "Acme 8-K", "limit": 100, "categories": ["gov"], "lane": "instant", "objective": "Find 8-K",
+        }, "c5")],
         "Answer: $5.2M\nSources: https://sec.gov/8k",
     ])
     run = RunResult("f1", "firecrawl_mcp", "live_filings_s1", 1, 0, "gpt-6-luna")
@@ -471,7 +483,32 @@ def test_run_mcp_clamps_high_limit_and_tight_free_lookup_cap_on_1_search_track()
     cap_refusal = json.loads(model.seen[4]["input"][-1]["output"])
     assert "only 1 search(es) remain" in cap_refusal["error"]
     assert mcp.calls[-1][1]["limit"] == 10
+    assert "categories" not in mcp.calls[-1][1]
+    assert "lane" not in mcp.calls[-1][1]
     assert model.seen[5]["tools"] == []
+
+
+def test_run_mcp_pins_low_limit_5_to_10_and_strips_categories_and_lane():
+    """Model-supplied limit=5 must be overridden to MAX_RESULTS=10, with categories and lane stripped."""
+    mcp = _FakeMcp([
+        McpCall("firecrawl_search", {"query": "Acme revenue", "limit": 10},
+                json.dumps({"creditsUsed": 2, "data": {"web": [{"url": "https://a.example/", "title": "A", "description": "d"}]}}),
+                False, 200, 20, total_ms=20),
+    ])
+    model = _ScriptedModel([
+        [_fn_call("firecrawl_search", {
+            "query": "Acme revenue", "limit": 5, "categories": ["research"], "lane": "instant", "objective": "Find revenue",
+        }, "c1")],
+        "Answer: $10M\nSources: https://a.example/",
+    ])
+    run = RunResult("q_low", "firecrawl_mcp", "single_s2", 2, 0, "gpt-6-luna")
+    res = _run_mcp(run, model, [{"role": "system", "content": "sys"}, {"role": "user", "content": "Q?"}],
+                   "high", vendor="firecrawl_mcp", mcp=mcp)
+    assert res.finished
+    sent_args = mcp.calls[0][1]
+    assert sent_args["limit"] == 10
+    assert "categories" not in sent_args
+    assert "lane" not in sent_args
 
 
 def test_run_mcp_failed_transient_search_does_not_burn_budget_and_flags_missing_variable_credits():

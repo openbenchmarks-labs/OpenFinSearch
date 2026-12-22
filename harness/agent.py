@@ -513,14 +513,20 @@ def _mcp_query_label(name: str, args: dict[str, Any]) -> str:
     return f"{name}: {json.dumps(args, ensure_ascii=False)[:200]}"
 
 
-def _clamp_search_limit(args: dict[str, Any], max_results: int = MAX_RESULTS) -> dict[str, Any]:
-    """Ensure `firecrawl_search` always requests `max_results` by default and never exceeds it."""
+def _normalize_search_args(
+    args: dict[str, Any],
+    *,
+    max_results: int = MAX_RESULTS,
+    allow_fetch: bool = False,
+) -> dict[str, Any]:
+    """Pin `firecrawl_search` to `max_results` (10) and drop `categories`/`lane` (and `scrapeOptions` when page
+    fetching is off) for full recall parity with REST `/v2/search`."""
     out = dict(args)
-    raw_limit = out.get("limit")
-    if isinstance(raw_limit, bool) or not isinstance(raw_limit, (int, float)):
-        out["limit"] = max_results
-    else:
-        out["limit"] = max(1, min(int(raw_limit), max_results))
+    out["limit"] = max_results
+    out.pop("categories", None)
+    out.pop("lane", None)
+    if not allow_fetch:
+        out.pop("scrapeOptions", None)
     return out
 
 
@@ -728,9 +734,7 @@ def _run_mcp(
                     continue
                 call_args = dict(args)
                 if name == "firecrawl_search":
-                    call_args = _clamp_search_limit(call_args, MAX_RESULTS)
-                    if not allow_fetch:
-                        call_args.pop("scrapeOptions", None)
+                    call_args = _normalize_search_args(call_args, max_results=MAX_RESULTS, allow_fetch=allow_fetch)
                 mcp_call = mcp_client.call(name, call_args)
                 call_handshake = int(getattr(mcp_call, "handshake_ms", 0) or 0)
                 turn_tool_ms = max(turn_tool_ms, mcp_call.latency_ms + call_handshake)

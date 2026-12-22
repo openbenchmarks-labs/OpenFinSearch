@@ -446,7 +446,8 @@ class FirecrawlMcp:
 
         When `allow_fetch` is False (OpenFinSearch `--mode search` and `live-filings`), `firecrawl_scrape` is omitted
         and `scrapeOptions` is stripped from `firecrawl_search` so page fetching stays strictly disabled.
-        When `max_results` is given, `firecrawl_search`'s `limit` schema maximum is capped to `max_results`.
+        `categories` and `lane` are always stripped from `firecrawl_search` (and `limit` is stripped when `max_results`
+        is pinned) so the agent cannot starve web recall or trigger invalid-category errors.
         """
         self.connect()
         out = []
@@ -459,10 +460,16 @@ class FirecrawlMcp:
             if spec["name"] == "firecrawl_search":
                 props = parameters.get("properties")
                 if isinstance(props, dict):
+                    removed = {"categories", "lane"}
                     if not allow_fetch:
-                        props.pop("scrapeOptions", None)
-                    if max_results is not None and isinstance(props.get("limit"), dict):
-                        props["limit"]["maximum"] = int(max_results)
+                        removed.add("scrapeOptions")
+                    if max_results is not None:
+                        removed.add("limit")
+                    for key in removed:
+                        props.pop(key, None)
+                    req = parameters.get("required")
+                    if isinstance(req, list):
+                        parameters["required"] = [r for r in req if r not in removed]
             out.append({
                 "type": "function",
                 "name": spec["name"],
