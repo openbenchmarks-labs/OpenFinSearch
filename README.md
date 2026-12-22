@@ -27,7 +27,7 @@ Under the board, two model baselines show what a search API adds: the same agent
 
 ## Tools evaluated
 
-13 search tools (18 setups) configured in [`tools/`](tools/README.md):
+13 search tools (19 setups) configured in [`tools/`](tools/README.md):
 
 `brave`, `epochal`, `exa`, `firecrawl`, `keenable`, `nimble`, `parallel`, `perplexity`, `serp`, `tako`, `tavily`, `tinyfish`, `you`
 
@@ -44,7 +44,7 @@ See [`data/README.md`](data/README.md) for the exact `.jsonl` file names and fie
 
 - [`data/`](data/README.md): Dataset layout, Hugging Face location, and file schemas (no question files committed).
 - [`harness/`](harness/README.md): `finsearch` CLI (`vendors`, `run`, `rejudge`, `summary`, `grade`, `majority`, `tiers`, `latency`, `live-collect`, `live-grade`, `live-filings`), agent loop, model baselines, and search adapters.
-- [`tools/`](tools/README.md): One `<tool>.yaml` config per search tool (12 tools, 17 setups).
+- [`tools/`](tools/README.md): One `<tool>.yaml` config per search tool (12 tools, 18 setups).
 - [`judge/`](judge/README.md): Answer judge, prompt, majority grading, tiers, and board summary calculations.
 - [`benchmark.yaml`](benchmark.yaml): Benchmark contract, scope, and refresh cadence.
 - [`AGENTS.md`](AGENTS.md): Entry guide for coding agents.

@@ -8,3 +8,18 @@ setups:
       # Standard plan: $83 a month for 100,000 credits, so $0.00083 per credit (Firecrawl, 15 Dec 2026).
       list_usd: 0.00166    # 2 credits per search with enrichment
       fetch_usd: 0.00083   # 1 credit per scrape
+  firecrawl_mcp:
+    name: Firecrawl MCP (Scout + Alexandria)
+    options:
+      mcp_search: true
+      usd_per_credit: 0.00083
+      tools:
+        - firecrawl_search
+        - firecrawl_scrape
+        - alexandria_library_search
+        - alexandria_library_read
+    pricing:
+      # Standard plan billed annually ($83/mo for 100,000 credits -> $0.00083/credit).
+      # Each MCP call is billed from the exact credits reported in its response; list_usd / fetch_usd are fallbacks.
+      list_usd: 0.00166
+      fetch_usd: 0.00083
