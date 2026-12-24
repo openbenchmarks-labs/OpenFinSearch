@@ -110,3 +110,34 @@ def test_firecrawl_without_enrichment_ignores_additional_results(monkeypatch):
     assert plain.search_request("q", 5).body == {"query": "q", "limit": 5}
     payload = {"data": {"web": [{"url": "https://a.example/"}], "additionalResults": [{"url": "https://b.example/"}]}}
     assert [h["url"] for h in plain.parse_hits(payload, 5)] == ["https://a.example/"]
+
+
+def test_epochal_live_search_entities_and_fetch(monkeypatch):
+    """Epochal Live Search: query and num_results only (capped at 10), World entity data added to the snippet,
+    and a page Epochal could not read (200 with status error) is a failed fetch. Dry: nothing reaches Epochal."""
+    monkeypatch.setenv("EPOCHAL_API_KEY", "k")
+    stock = {"id": "https://world.epochal.com/stock/x", "type": "stock", "updated_at": "2026-12-03T17:40:00Z",
+             "properties": {"identifiers": {"ticker": "NVDA"}, "latest": {"date": "2026-12-02", "close": 151.72}}}
+    results = [{"url": "https://world.epochal.com/stock/x", "title": "Nvidia Corp", "snippet": "NVDA", "entity": stock},
+               {"url": "https://a.example/", "title": "A", "snippet": "s", "published_at": "2026-12-01T06:00:00Z",
+                "entity": None},
+               {"url": "https://a.example/", "title": "dup", "snippet": "d"}]
+    sent = _scripted(monkeypatch, [_reply(200, {"request_id": "r", "results": results}),
+                                   _reply(200, {"status": "success", "url": "https://a.example/",
+                                                "final_url": "https://a.example/p", "title": "A", "content": "page"}),
+                                   _reply(200, {"status": "error", "page_error": {"http_status_code": 404},
+                                                "content": ""})])
+    assert adapters.required_env(["epochal"]) == ["EPOCHAL_API_KEY"]
+    call = adapters.search("epochal", "NVDA close", max_results=20)
+    assert sent[0].url == "https://api.epochal.com/v1/search"
+    assert sent[0].body == {"query": "NVDA close", "num_results": 10}
+    assert call.cost_usd == 0.005 and [h["url"] for h in call.hits] == ["https://world.epochal.com/stock/x",
+                                                                         "https://a.example/"]
+    assert call.hits[0]["snippet"] == ('NVDA\nEpochal World stock data (updated 2026-12-03T17:40:00Z): '
+                                       '{"identifiers":{"ticker":"NVDA"},"latest":{"date":"2026-12-02","close":151.72}}')
+    assert call.hits[0]["metadata"]["entity_type"] == "stock"
+    assert call.hits[1]["snippet"] == "s" and call.hits[1]["published"] == "2026-12-01"
+    page = adapters.fetch("epochal", "https://a.example/", objective="o", max_chars=100)
+    assert sent[1].body == {"url": "https://a.example/", "max_characters": 100}
+    assert page.page["text"] == "page" and page.page["final_url"] == "https://a.example/p"
+    assert adapters.fetch("epochal", "https://a.example/", objective="o", max_chars=100).status == "error"

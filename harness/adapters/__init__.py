@@ -14,6 +14,7 @@ import yaml
 
 from ..search_api import Adapter, VendorCall
 from .brave import Brave
+from .epochal import Epochal
 from .exa import Exa
 from .firecrawl import Firecrawl
 from .keenable import Keenable
@@ -31,6 +32,7 @@ TOOLS_DIR = Path(__file__).resolve().parents[2] / "tools"
 ADAPTERS: dict[str, type[Adapter]] = {
     "exa": Exa, "parallel": Parallel, "you": You, "tavily": Tavily, "nimble": Nimble, "firecrawl": Firecrawl,
     "tako": Tako, "tinyfish": TinyFish, "perplexity": Perplexity, "brave": Brave, "serp": Serp, "keenable": Keenable,
+    "epochal": Epochal,
 }
 
 REGISTRY: dict[str, Adapter] = {}

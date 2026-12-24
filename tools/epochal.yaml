@@ -1,0 +1,7 @@
+tool: epochal
+setups:
+  epochal:
+    name: Epochal
+    pricing:            # Live Search and Live Fetch, docs.epochal.com/docs/get-started/pricing
+      list_usd: 0.005   # $5 per 1,000 searches (up to 10 results)
+      fetch_usd: 0.001  # $1 per 1,000 fetches
