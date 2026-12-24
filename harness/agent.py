@@ -17,7 +17,16 @@ from pathlib import Path
 from typing import Any
 
 from . import adapters
+from .adapters.firecrawl import parse_alexandria_hits, parse_mcp_search_hits
 from .config import FETCH_MAX_CHARS, MAX_RESULTS, SAFETY_MAX_TURNS
+from .firecrawl_mcp import (
+    MCP_RESULT_CHARS,
+    FirecrawlMcp,
+    McpConnectionError,
+    extract_mcp_credits_detail,
+    urls_in,
+)
+from .live_collect import error_class
 from .search_api import VendorCall
 
 SYSTEM_PROMPT = (Path(__file__).parent / "agent_prompt.txt").read_text().rstrip("\n")
@@ -153,6 +162,7 @@ class RunResult:
     notes: list[str] = field(default_factory=list)
     searches: list[SearchRecord] = field(default_factory=list)
     fetches: list[FetchRecord] = field(default_factory=list)
+    catalog_lookups: list[dict[str, Any]] = field(default_factory=list)
     turns: int = 0
     llm_ms: int = 0           # model time, without our rate-limit backoff
     model_wait_ms: int = 0    # rate-limit backoff on the model (ours, not the search API's)
@@ -299,6 +309,8 @@ def run_agent(
     ]
     if vendor == OPENAI_WEB_SEARCH:
         return _run_native(run, client, conversation, effort)
+    if vendor != NO_SEARCH and adapters.get(vendor).mcp_search:
+        return _run_mcp(run, client, conversation, effort, vendor=vendor)
     if vendor == NO_SEARCH:
         tools = []
     else:
@@ -464,5 +476,320 @@ def _run_native(run: RunResult, client: Any, conversation: list[dict[str, Any]],
     run.finished = bool(run.answer)
     if not run.finished:
         run.notes.append(f"no final answer (status {_get(response, 'status')})")
+    run.elapsed_ms = int((time.perf_counter() - started) * 1000)
+    return run
+
+
+def _record_usage(run: RunResult, response: Any) -> None:
+    served = _get(response, "model")
+    if served and served not in run.served_model:
+        run.served_model.append(served)
+    usage = _get(response, "usage")
+    if usage is None:
+        return
+    run.input_tokens += int(_get(usage, "input_tokens", 0) or 0)
+    run.output_tokens += int(_get(usage, "output_tokens", 0) or 0)
+    details = _get(usage, "output_tokens_details")
+    run.reasoning_tokens += int(_get(details, "reasoning_tokens", 0) or 0) if details is not None else 0
+    in_details = _get(usage, "input_tokens_details")
+    run.cached_input_tokens += int(_get(in_details, "cached_tokens", 0) or 0) if in_details is not None else 0
+    run.turn_usage.append({
+        "input": int(_get(usage, "input_tokens", 0) or 0),
+        "cached_input": int(_get(in_details, "cached_tokens", 0) or 0) if in_details is not None else 0,
+        "output": int(_get(usage, "output_tokens", 0) or 0),
+        "reasoning": int(_get(details, "reasoning_tokens", 0) or 0) if details is not None else 0,
+    })
+
+
+def _mcp_query_label(name: str, args: dict[str, Any]) -> str:
+    if name == "firecrawl_search":
+        return str(args.get("query") or "").strip()
+    if name == "alexandria_library_read":
+        raw_calls = args.get("calls")
+        if isinstance(raw_calls, list) and raw_calls:
+            parts = [f"{c.get('provider', '')}/{c.get('capability', '')}" for c in raw_calls if isinstance(c, dict)]
+            if parts:
+                return f"{name}: {', '.join(parts)}"[:240]
+    return f"{name}: {json.dumps(args, ensure_ascii=False)[:200]}"
+
+
+def _normalize_search_args(
+    args: dict[str, Any],
+    *,
+    max_results: int = MAX_RESULTS,
+    allow_fetch: bool = False,
+) -> dict[str, Any]:
+    """Pin `firecrawl_search` to `max_results` (10) and drop `categories`/`lane` (and `scrapeOptions` when page
+    fetching is off) for full recall parity with REST `/v2/search`."""
+    out = dict(args)
+    out["limit"] = max_results
+    out.pop("categories", None)
+    out.pop("lane", None)
+    if not allow_fetch:
+        out.pop("scrapeOptions", None)
+    return out
+
+
+def _run_mcp(
+    run: RunResult,
+    client: Any,
+    conversation: list[dict[str, Any]],
+    effort: str,
+    *,
+    vendor: str,
+    mcp: Any = None,
+) -> RunResult:
+    """Hosted MCP tool loop (Firecrawl Scout + Alexandria): same model, effort, prompt, output format, and search/fetch
+    budgets over Firecrawl's hosted MCP tools.
+
+    Free catalogue lookups (`alexandria_library_search`) do not consume the paid search budget and may be batched in
+    the same turn alongside paid calls (capped at `max(2, max_searches)`). Each successful `firecrawl_search` call
+    (with `limit` defaulted and clamped to `MAX_RESULTS`) and each capability entry in a successful
+    `alexandria_library_read.calls` counts as one search against `run.max_searches`; transient failed calls do not
+    consume paid search budget. When page fetching is disabled (`max_fetches == 0`), `firecrawl_scrape` is omitted and
+    `scrapeOptions` is stripped from `firecrawl_search`. Shared initialized MCP sessions avoid per-question handshake
+    storms, and any actual handshake latency is included honestly in `wall_ms` and `search_ms`.
+    """
+    adapter = adapters.get(vendor)
+    allow_fetch = adapter.native_fetch and run.max_fetches > 0
+    credit_usd = float(getattr(adapter, "usd_per_credit", 0.00083))
+    mcp_tools = getattr(adapter, "mcp_tools", None)
+    started = time.perf_counter()
+
+    try:
+        mcp_client = mcp or FirecrawlMcp.from_env(tools=mcp_tools, shared=True)
+        connect_lat_ms = int(mcp_client.connect() or 0)
+        try:
+            tools = mcp_client.tool_specs(allow_fetch=allow_fetch, max_results=MAX_RESULTS)
+        except TypeError:
+            tools = mcp_client.tool_specs(allow_fetch=allow_fetch)
+        instructions = mcp_client.system_instructions(allow_fetch=allow_fetch)
+    except McpConnectionError as exc:
+        run.searches.append(SearchRecord(
+            1, "mcp:connect", "error", exc.latency_ms, 0.0, [], str(exc),
+            total_ms=exc.latency_ms, attempts=1, raw_request={"tool": "mcp:connect"},
+        ))
+        run.notes.append(str(exc))
+        run.wall_ms += exc.latency_ms
+        run.elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return run
+
+    # Include any actual handshake latency in wall_ms and fold it onto the first recorded search call.
+    run.wall_ms += connect_lat_ms
+    pending_connect_ms = connect_lat_ms
+
+    free_names = [t["name"] for t in tools if mcp_client.is_free(t["name"])]
+    fetch_names = [t["name"] for t in tools if mcp_client.is_fetch(t["name"])]
+    paid_names = [t["name"] for t in tools if not mcp_client.is_free(t["name"]) and not mcp_client.is_fetch(t["name"])]
+    budget_parts: list[str] = []
+    if free_names:
+        budget_parts.append(
+            f"Catalogue lookups ({', '.join(free_names)}) are free, do not consume the search budget, "
+            f"and can run in the same turn alongside paid calls."
+        )
+    if paid_names:
+        budget_parts.append(
+            f"Paid data calls ({', '.join(paid_names)}) count against the {run.max_searches}-search budget: "
+            f"each firecrawl_search call and each capability entry in alexandria_library_read.calls counts as one search."
+        )
+    if fetch_names:
+        budget_parts.append(
+            f"Page fetches ({', '.join(fetch_names)}) count against the {run.max_fetches}-fetch budget "
+            f"and are allowed only for URLs that appeared in earlier tool results."
+        )
+
+    mcp_conversation: list[dict[str, Any]] = [conversation[0]]
+    if instructions:
+        mcp_conversation.append({"role": "system", "content": instructions})
+    if budget_parts:
+        mcp_conversation.append({"role": "system", "content": " ".join(budget_parts)})
+    mcp_conversation.extend(conversation[1:])
+
+    seen_urls: set[str] = set()
+    paid_searches = 0
+    free_lookups = 0
+    failed_paid_calls = 0
+    account_failed = False
+    max_free = max(2, run.max_searches)
+    max_failed_paid = max(2, run.max_searches)
+
+    for _turn in range(SAFETY_MAX_TURNS):
+        budget_left = (
+            not account_failed
+            and failed_paid_calls < max_failed_paid
+            and (paid_searches < run.max_searches or len(run.fetches) < run.max_fetches)
+        )
+        t0 = time.perf_counter()
+        waits: list[float] = []
+        response = _create_with_backoff(
+            client,
+            wait=waits,
+            model=run.model,
+            reasoning={"effort": effort},
+            tools=tools if budget_left else [],
+            input=mcp_conversation,
+            max_output_tokens=64_000,
+            store=False,
+            include=["reasoning.encrypted_content"],
+        )
+        waited_ms = int(sum(waits) * 1000)
+        turn_llm_ms = int((time.perf_counter() - t0) * 1000) - waited_ms
+        run.llm_ms += turn_llm_ms
+        run.model_wait_ms += waited_ms
+        run.turn_llm_ms.append(turn_llm_ms)
+        run.turns += 1
+        _record_usage(run, response)
+
+        calls = [i for i in (_get(response, "output") or []) if _get(i, "type") == "function_call"]
+        run.wall_ms += turn_llm_ms
+        turn_tool_ms = 0
+        if not calls:
+            run.answer = _final_text(_get(response, "output_text") or "")
+            run.finished = True
+            break
+
+        for item in _get(response, "output") or []:
+            mcp_conversation.append(_as_input(item))
+
+        for call in calls:
+            name, args = _get(call, "name"), _args(call)
+            if mcp_client.is_free(name):
+                if free_lookups >= max_free:
+                    mcp_conversation.append(_tool_output(call, {
+                        "error": f"free catalogue lookup limit ({max_free}) reached; proceed with paid data calls or write your final answer",
+                    }))
+                    continue
+                mcp_call = mcp_client.call(name, args)
+                call_handshake = int(getattr(mcp_call, "handshake_ms", 0) or 0)
+                turn_tool_ms = max(turn_tool_ms, mcp_call.latency_ms + call_handshake)
+                run.catalog_lookups.append({
+                    "seq": len(run.catalog_lookups) + 1,
+                    "tool": name,
+                    "command": str(args.get("command") or ""),
+                    "status": "error" if mcp_call.is_error else "ok",
+                    "latency_ms": mcp_call.latency_ms + call_handshake,
+                    "cost_usd": 0.0,
+                    "error": mcp_call.error,
+                })
+                if not mcp_call.is_error:
+                    free_lookups += 1
+                    seen_urls.update(urls_in(mcp_call.text))
+                mcp_conversation.append(_tool_output(call, (
+                    {"tool": name, "result": mcp_call.text[:MCP_RESULT_CHARS]}
+                    if not mcp_call.is_error
+                    else {"tool": name, "error": mcp_call.error or "error"}
+                )))
+            elif mcp_client.is_fetch(name):
+                if not allow_fetch:
+                    mcp_conversation.append(_tool_output(call, {"error": "page fetching is disabled in this mode"}))
+                    continue
+                url = str(args.get("url") or "").strip()
+                objective = str(args.get("objective") or "")
+                if len(run.fetches) >= run.max_fetches:
+                    mcp_conversation.append(_tool_output(call, {
+                        "error": "fetch budget exhausted; no more tool calls are possible. Write your final answer now, in the Answer / Sources format, with what you have",
+                    }))
+                    continue
+                normalized_url = url if url.startswith(("http://", "https://")) else f"https://{url}"
+                if url not in seen_urls and normalized_url not in seen_urls:
+                    run.notes.append(f"rejected fetch of unseen URL: {url}")
+                    mcp_conversation.append(_tool_output(call, {
+                        "error": "you can only fetch URLs that appeared in earlier search results",
+                    }))
+                    continue
+                mcp_call = mcp_client.call(name, args)
+                call_handshake = int(getattr(mcp_call, "handshake_ms", 0) or 0)
+                turn_tool_ms = max(turn_tool_ms, mcp_call.latency_ms + call_handshake)
+                if mcp_call.is_error:
+                    cost_usd: float | None = 0.0
+                else:
+                    credits, _ = extract_mcp_credits_detail(mcp_call.text, name, raw=mcp_call.raw, arguments=args)
+                    cost_usd = round(credits * credit_usd, 6) if credits is not None else None
+                run.fetches.append(FetchRecord(
+                    len(run.fetches) + 1, url, objective, "error" if mcp_call.is_error else "ok",
+                    mcp_call.latency_ms + call_handshake, cost_usd, normalized_url, "",
+                    mcp_call.text[:FETCH_MAX_CHARS] if not mcp_call.is_error else "",
+                    len(mcp_call.text) > FETCH_MAX_CHARS if not mcp_call.is_error else False,
+                    mcp_call.error, None, total_ms=mcp_call.total_ms + call_handshake, attempts=mcp_call.attempts,
+                ))
+                mcp_conversation.append(_tool_output(call, (
+                    {"tool": name, "url": normalized_url, "text": mcp_call.text[:FETCH_MAX_CHARS]}
+                    if not mcp_call.is_error
+                    else {"tool": name, "error": mcp_call.error or "error"}
+                )))
+            elif name in paid_names:
+                raw_calls = args.get("calls") if name == "alexandria_library_read" else None
+                n_ops = len(raw_calls) if isinstance(raw_calls, list) and len(raw_calls) > 0 else 1
+                remaining = run.max_searches - paid_searches
+                if remaining <= 0:
+                    mcp_conversation.append(_tool_output(call, {
+                        "error": "search budget exhausted; no more tool calls are possible. Write your final answer now, in the Answer / Sources format, with what you have",
+                    }))
+                    continue
+                if n_ops > remaining:
+                    mcp_conversation.append(_tool_output(call, {
+                        "error": f"not run: {name} requested {n_ops} capabilities but only {remaining} search(es) remain in budget; reduce calls to at most {remaining}",
+                        "searches_left": remaining,
+                    }))
+                    continue
+                call_args = dict(args)
+                if name == "firecrawl_search":
+                    call_args = _normalize_search_args(call_args, max_results=MAX_RESULTS, allow_fetch=allow_fetch)
+                mcp_call = mcp_client.call(name, call_args)
+                call_handshake = int(getattr(mcp_call, "handshake_ms", 0) or 0)
+                turn_tool_ms = max(turn_tool_ms, mcp_call.latency_ms + call_handshake)
+                folded_connect = pending_connect_ms
+                pending_connect_ms = 0
+                record_latency_ms = mcp_call.latency_ms + call_handshake + folded_connect
+                record_total_ms = mcp_call.total_ms + call_handshake + folded_connect
+
+                hits: list[dict[str, Any]] = []
+                if mcp_call.is_error:
+                    cost_usd = 0.0
+                    failed_paid_calls += 1
+                    if error_class("error", mcp_call.error) == "account":
+                        account_failed = True
+                else:
+                    credits, _ = extract_mcp_credits_detail(
+                        mcp_call.text, name, raw=mcp_call.raw, arguments=call_args,
+                    )
+                    if credits is None:
+                        cost_usd = None
+                        run.notes.append(f"missing reported credits for {name}; cost_usd is unknown")
+                    else:
+                        cost_usd = round(credits * credit_usd, 6)
+                    paid_searches += n_ops
+                    seen_urls.update(urls_in(mcp_call.text))
+                    if name == "firecrawl_search":
+                        hits = parse_mcp_search_hits(mcp_call.text, mcp_call.raw, call_args["limit"])
+                    elif name == "alexandria_library_read":
+                        hits = parse_alexandria_hits(mcp_call.text, mcp_call.raw)
+
+                run.searches.append(SearchRecord(
+                    len(run.searches) + 1,
+                    _mcp_query_label(name, call_args),
+                    "error" if mcp_call.is_error else "ok",
+                    record_latency_ms,
+                    cost_usd,
+                    hits,
+                    mcp_call.error,
+                    mcp_call.raw if mcp_call.raw is not None else mcp_call.text[:MCP_RESULT_CHARS],
+                    total_ms=record_total_ms,
+                    attempts=mcp_call.attempts,
+                    objective=str(call_args.get("objective") or ""),
+                    raw_request={"tool": name, "arguments": call_args},
+                    connect_ms=mcp_call.connect_ms,
+                ))
+                mcp_conversation.append(_tool_output(call, (
+                    {"tool": name, "result": mcp_call.text[:MCP_RESULT_CHARS]}
+                    if not mcp_call.is_error
+                    else {"tool": name, "error": mcp_call.error or "error"}
+                )))
+            else:
+                mcp_conversation.append(_tool_output(call, {"error": f"unknown tool {name}"}))
+        run.wall_ms += turn_tool_ms
+    else:
+        run.notes.append("hit the safety turn cap without a final answer")
+
     run.elapsed_ms = int((time.perf_counter() - started) * 1000)
     return run

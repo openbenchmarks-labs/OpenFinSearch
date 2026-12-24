@@ -268,6 +268,7 @@ class Adapter:
     native_fetch: bool = False
     objective_search: bool = False         # the API takes a research objective with the keyword query; the agent
                                            # then writes both, and search_request gets `objective`
+    mcp_search: bool = False               # hosted MCP tool loop (agent._run_mcp, e.g. Firecrawl Scout + Alexandria)
 
     # --- search ---
     def search_request(self, query: str, max_results: int) -> HttpRequest:
