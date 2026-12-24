@@ -9,7 +9,7 @@
   finsearch summary runs/<stamp>                      rebuild summary.md from results.jsonl
   finsearch grade runs/<stamp> --grading 2            grade every answer again (3: only where gradings 1 and 2 disagree)
   finsearch majority runs/<stamp> runs/<stamp>-final  final grade = majority of the gradings
-  finsearch tiers runs/<stamp>-final                  McNemar tiers per task
+  finsearch tiers runs/<stamp>-final                  accuracy tiers per task
   finsearch latency --vendors exa_lite,tavily --ids a,b   each vendor on its own, one call in flight -> latency.md
   finsearch live-collect --date 2026-10-07 --vendors exa_lite
   finsearch live-grade runs/live/<stamp> --closes keys/   grade against the answer key
@@ -263,7 +263,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("out_dir", help="new directory for the final run (must not exist)")
     p.set_defaults(fn=cmd_majority)
 
-    p = sub.add_parser("tiers", help="McNemar tiers per task from a run's results.jsonl -> tiers.json")
+    p = sub.add_parser("tiers", help="accuracy tiers per task from a run's results.jsonl -> tiers.json")
     p.add_argument("run_dir")
     p.set_defaults(fn=cmd_tiers)
 

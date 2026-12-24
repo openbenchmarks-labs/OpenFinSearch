@@ -1,8 +1,10 @@
 """Tiers per task: which tools can't be told apart from the leader, by a paired test.
 
-The tier leader is the most accurate tool not yet placed. Each other tool is compared with it by an exact McNemar
+The tier leader is the most accurate tool not yet placed. Each other tool is compared with it by an exact paired
 test over the answers both gave (same question, same repeat), and the p-values are Holm-adjusted across those
-comparisons. A tool whose adjusted p is 0.05 or more joins the leader's tier; the rest go on to the next tier, led by
+comparisons. The test counts questions, not answers: repeats of one question are not independent, so each question
+contributes its net wins across repeats. With one repeat it is the exact McNemar test.
+A tool whose adjusted p is 0.05 or more joins the leader's tier; the rest go on to the next tier, led by
 the most accurate of them. Accuracy and the answers counted follow board_summary: failed grading and failures on our
 side are left out, an answer whose every search failed on the tool's side counts as wrong.
 
@@ -12,7 +14,6 @@ Run it on the final (majority-graded) run: finsearch tiers <run>  ->  <run>/tier
 from __future__ import annotations
 
 import json
-import math
 from collections import defaultdict
 from pathlib import Path
 
@@ -23,12 +24,26 @@ from .board_summary import _correct, answer_error_class, read_rows
 ALPHA = 0.05
 
 
-def mcnemar(b: int, c: int) -> float:
-    """Exact two-sided McNemar p from the discordant pairs: b (leader right, other wrong), c (the reverse)."""
-    n = b + c
-    if n == 0:
-        return 1.0
-    return min(1.0, 2 * sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2 ** n)
+def question_gaps(a: dict[tuple, bool], b: dict[tuple, bool]) -> list[int]:
+    """Per question, a's correct answers minus b's, over the (question, repeat) pairs both answered."""
+    gaps: dict = defaultdict(int)
+    for question, repeat in a.keys() & b.keys():
+        gaps[question] += a[question, repeat] - b[question, repeat]
+    return list(gaps.values())
+
+
+def paired_p(gaps: list[int]) -> float:
+    """Exact two-sided sign-flip p: if the tools are equally good, each question's gap is as likely +g as -g."""
+    ways = {0: 1}                                   # sum of the signed gaps -> sign choices that give it
+    sizes = [abs(g) for g in gaps if g]
+    for g in sizes:
+        step: dict = defaultdict(int)
+        for total, n in ways.items():
+            step[total + g] += n
+            step[total - g] += n
+        ways = step
+    seen = abs(sum(gaps))
+    return sum(n for total, n in ways.items() if abs(total) >= seen) / 2 ** len(sizes)
 
 
 def holm(ps: list[float]) -> list[float]:
@@ -59,7 +74,7 @@ def tiers(outcomes: dict[str, dict[tuple, bool]]) -> dict[str, dict]:
             both = a.keys() & b_out.keys()
             b = sum(1 for k in both if a[k] and not b_out[k])
             c = sum(1 for k in both if not a[k] and b_out[k])
-            tests.append((v, mcnemar(b, c), b, c))
+            tests.append((v, paired_p(question_gaps(a, b_out)), b, c))
         for (v, _p, b, c), adj in zip(tests, holm([t[1] for t in tests])):
             if adj >= ALPHA:
                 left.remove(v)

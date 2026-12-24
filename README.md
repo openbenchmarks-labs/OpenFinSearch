@@ -21,7 +21,7 @@ The benchmark evaluates search APIs across four financial task types:
 
 For historical and multi-hop tasks, the agent receives only the question, date, and search snippets (url, title, snippet, and publication date when the tool returns one) with page fetching disabled (`--mode search`). `judge/answer_judge.py` grades each answer against ground truth within its tolerance, and `judge/board_summary.py` computes accuracy, repeat variance, and cost.
 
-The board grades every answer twice and settles disagreements with a third grading; the final grade is the majority (`judge/majority.py`). Tools are then grouped into tiers per task by an exact McNemar test against the tier leader, Holm-adjusted (`judge/tiers.py`).
+The board grades every answer twice and settles disagreements with a third grading; the final grade is the majority (`judge/majority.py`). Tools are then grouped into tiers per task by an exact paired test over questions against the tier leader, Holm-adjusted (`judge/tiers.py`).
 
 Under the board, two model baselines show what a search API adds: the same agent with no search (`no_search`), and with OpenAI's own web search in place of a search API (`openai_web_search`).
 
