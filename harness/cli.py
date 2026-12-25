@@ -10,6 +10,7 @@
   finsearch grade runs/<stamp> --grading 2            grade every answer again (3: only where gradings 1 and 2 disagree)
   finsearch majority runs/<stamp> runs/<stamp>-final  final grade = majority of the gradings
   finsearch tiers runs/<stamp>-final                  McNemar tiers per task
+  finsearch diff runs/<old> runs/<new> [--json]       compare two runs for drift, latency, and cost
   finsearch latency --vendors exa_lite,tavily --ids a,b   each vendor on its own, one call in flight -> latency.md
   finsearch live-collect --date 2026-10-07 --vendors exa_lite
   finsearch live-grade runs/live/<stamp> --closes keys/   grade against the answer key
@@ -104,12 +105,13 @@ def cmd_rejudge(args) -> None:
 
     out_dir = Path(args.run_dir)
     m = json.loads((out_dir / "manifest.json").read_text())
-    from judge.answer_judge import FILINGS_RULES, JUDGE_MODEL
+    from judge.answer_judge import FILINGS_JUDGE_MODEL, FILINGS_RULES, JUDGE_MODEL
 
     filings = m.get("task") == LIVE_FILINGS
     load = load_live_filings if filings else load_questions
     rejudge(out_dir, load(args.data or m["data"]), ids=set(args.ids.split(",")) if args.ids else None,
-            model=m.get("judge") or JUDGE_MODEL, extra_rules=FILINGS_RULES if filings else "")
+            model=m.get("judge") or (FILINGS_JUDGE_MODEL if filings else JUDGE_MODEL),
+            extra_rules=FILINGS_RULES if filings else "")
 
 
 def cmd_summary(args) -> None:
@@ -140,6 +142,13 @@ def cmd_tiers(args) -> None:
     from judge.tiers import write_tiers
 
     print(write_tiers(Path(args.run_dir)).read_text())
+
+
+def cmd_diff(args) -> None:
+    from judge.diff import diff_runs, format_report
+
+    report = diff_runs(Path(args.old_run), Path(args.new_run))
+    print(json.dumps(report, indent=2) if args.json else format_report(report))
 
 
 def cmd_live_collect(args) -> None:
@@ -266,6 +275,12 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("tiers", help="McNemar tiers per task from a run's results.jsonl -> tiers.json")
     p.add_argument("run_dir")
     p.set_defaults(fn=cmd_tiers)
+
+    p = sub.add_parser("diff", help="compare two run directories offline for accuracy, latency, and cost drift")
+    p.add_argument("old_run")
+    p.add_argument("new_run")
+    p.add_argument("--json", action="store_true", help="print full structured diff as JSON")
+    p.set_defaults(fn=cmd_diff)
 
     p = sub.add_parser("live-collect", help="live lookup: ask the vendors at set delays after the close")
     p.add_argument("--date", required=True, help="trading day whose close stocks are asked about (YYYY-MM-DD)")

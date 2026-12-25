@@ -43,7 +43,7 @@ See [`data/README.md`](data/README.md) for the exact `.jsonl` file names and fie
 ## Repository structure
 
 - [`data/`](data/README.md): Dataset layout, Hugging Face location, and file schemas (no question files committed).
-- [`harness/`](harness/README.md): `finsearch` CLI (`vendors`, `run`, `rejudge`, `summary`, `grade`, `majority`, `tiers`, `latency`, `live-collect`, `live-grade`, `live-filings`), agent loop, model baselines, and search adapters.
+- [`harness/`](harness/README.md): `finsearch` CLI (`vendors`, `run`, `rejudge`, `summary`, `grade`, `majority`, `tiers`, `diff`, `latency`, `live-collect`, `live-grade`, `live-filings`), agent loop, model baselines, and search adapters.
 - [`tools/`](tools/README.md): One `<tool>.yaml` config per search tool (12 tools, 17 setups).
 - [`judge/`](judge/README.md): Answer judge, prompt, majority grading, tiers, and board summary calculations.
 - [`benchmark.yaml`](benchmark.yaml): Benchmark contract, scope, and refresh cadence.
