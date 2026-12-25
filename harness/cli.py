@@ -5,6 +5,7 @@
   finsearch run --vendors no_search,openai_web_search --model gpt-6.3-astra   model baselines
   finsearch run --resume runs/<stamp>                 continue a stopped run
   finsearch run --resume runs/<stamp> --retry-vendor-errors   also re-run answers whose every search failed
+  finsearch retry runs/<stamp> [--dry-run] [--include-ungraded]   retry missing and harness-side failures only
   finsearch rejudge runs/<stamp> [--ids a,b]          re-grade failed judge calls (or given questions)
   finsearch summary runs/<stamp>                      rebuild summary.md from results.jsonl
   finsearch grade runs/<stamp> --grading 2            grade every answer again (3: only where gradings 1 and 2 disagree)
@@ -95,6 +96,68 @@ def cmd_latency(args) -> None:
     check_env(keys, grade=False)
     run_pass(questions, keys, out_dir=out_dir, mode=args.mode, today=args.today,
              data_label=args.data or f"hf:{config.DATASET_REPO}")
+
+
+def cmd_retry(args) -> None:
+    from judge.retry_plan import build_retry_plan, format_retry_plan, prune_slots_for_rerun
+
+    out_dir = Path(args.run_dir)
+    plan = build_retry_plan(out_dir, include_ungraded=args.include_ungraded)
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        print(format_retry_plan(plan))
+    if args.dry_run:
+        return
+
+    m = json.loads((out_dir / "manifest.json").read_text())
+    if plan["rerun_slots"]:
+        prune_slots_for_rerun(out_dir, plan["rerun_slots"])
+        from .live_filings import TASK as LIVE_FILINGS
+        from .questions import load_live_filings, load_questions
+        from .runner import check_env, run
+
+        wanted_ids = sorted({qid for qid, _, _ in plan["rerun_slots"]})
+        wanted_vendors = sorted({v for _, v, _ in plan["rerun_slots"]})
+        check_env(wanted_vendors, grade=True)
+        data_src = args.data or m["data"]
+        if m.get("task") == LIVE_FILINGS:
+            from .live_filings import run as run_filings
+
+            questions = [q for q in load_live_filings(data_src) if q["id"] in set(wanted_ids)]
+            today = "" if m.get("today_in_prompt") == "send date (New York)" else m.get("today_in_prompt", "")
+            run_filings(questions, wanted_vendors, out_dir=out_dir, data_label=data_src, today=today)
+        else:
+            questions = [q for q in load_questions(data_src) if q["id"] in set(wanted_ids)]
+            run(
+                questions,
+                wanted_vendors,
+                out_dir=out_dir,
+                repeats=int(m.get("repeats", config.DEFAULT_REPEATS)),
+                mode=m.get("mode", "search"),
+                today=m.get("today_in_prompt", config.DEFAULT_TODAY),
+                data_label=data_src,
+                retry_vendor_errors=False,
+                model=m.get("model", ""),
+            )
+
+    if args.include_ungraded and plan["ungraded_slots"]:
+        from judge.answer_judge import FILINGS_RULES, JUDGE_MODEL
+
+        from .live_filings import TASK as LIVE_FILINGS
+        from .questions import load_live_filings, load_questions
+        from .runner import rejudge
+
+        filings = m.get("task") == LIVE_FILINGS
+        load = load_live_filings if filings else load_questions
+        ungraded_ids = {qid for qid, _, _ in plan["ungraded_slots"]}
+        rejudge(
+            out_dir,
+            load(args.data or m["data"]),
+            ids=ungraded_ids,
+            model=m.get("judge") or JUDGE_MODEL,
+            extra_rules=FILINGS_RULES if filings else "",
+        )
 
 
 def cmd_rejudge(args) -> None:
@@ -239,6 +302,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--out", default="", help="pass directory (default runs/latency/<stamp>); an existing one continues")
     p.add_argument("--summary-only", action="store_true", help="rebuild latency.md for --out without running anything")
     p.set_defaults(fn=cmd_latency)
+
+    p = sub.add_parser("retry", help="retry missing slots and harness-side failures without laundering vendor errors")
+    p.add_argument("run_dir")
+    p.add_argument("--dry-run", action="store_true", help="print the retry plan without executing API calls")
+    p.add_argument("--json", action="store_true", help="print the retry plan as JSON")
+    p.add_argument("--include-ungraded", action="store_true", help="also re-grade rows with judge_error")
+    p.add_argument("--data", default="", help="default: the dataset recorded in the run's manifest")
+    p.set_defaults(fn=cmd_retry)
 
     p = sub.add_parser("rejudge", help="re-grade a run")
     p.add_argument("run_dir")
