@@ -18,7 +18,6 @@ from typing import Any
 JUDGE_MODEL = "claude-opus-5-5"
 FILINGS_JUDGE_MODEL = "claude-sonnet-5-5"
 JUDGE_EFFORT = "medium"
-JUDGE_BACKEND = (os.environ.get("JUDGE_BACKEND") or "anthropic").lower()
 # Bedrock: model -> (client class name, Bedrock model id). Opus 5.5 is served on the Mantle endpoint.
 BEDROCK = {JUDGE_MODEL: ("AnthropicBedrockMantle", "anthropic.claude-opus-5-5"),
            FILINGS_JUDGE_MODEL: ("AnthropicBedrock", "us.anthropic.claude-sonnet-5-5")}
@@ -34,19 +33,25 @@ FILINGS_RULES = """
     tolerance "+/-$1": $5.206 million and $5.21 million are correct; $5.2 million is too coarse."""
 
 
+def judge_backend() -> str:
+    """The judge backend from the environment. Read on each call so a .env loaded by the CLI applies."""
+    return (os.environ.get("JUDGE_BACKEND") or "anthropic").lower()
+
+
 def needs_api_key() -> bool:
     """True when the judge runs on the Anthropic API, so ANTHROPIC_API_KEY is required."""
-    return JUDGE_BACKEND == "anthropic"
+    return judge_backend() == "anthropic"
 
 
 def judge_client(model: str = JUDGE_MODEL) -> Any:
     import anthropic
 
-    if JUDGE_BACKEND == "bedrock":
+    backend = judge_backend()
+    if backend == "bedrock":
         return getattr(anthropic, BEDROCK[model][0])(aws_region=os.environ.get("AWS_REGION") or "us-east-1",
                                                       max_retries=4)
-    if JUDGE_BACKEND != "anthropic":
-        raise RuntimeError(f"JUDGE_BACKEND must be anthropic or bedrock, not {JUDGE_BACKEND!r}")
+    if backend != "anthropic":
+        raise RuntimeError(f"JUDGE_BACKEND must be anthropic or bedrock, not {backend!r}")
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise RuntimeError("ANTHROPIC_API_KEY is not set (see .env.example)")
     return anthropic.Anthropic(max_retries=4)
@@ -83,7 +88,7 @@ def judge(client: Any, q: dict[str, Any], candidate: str, model: str = JUDGE_MOD
         candidate=candidate or "(no answer)", extra_rules=extra_rules,
     )
     t0 = time.perf_counter()
-    if JUDGE_BACKEND == "bedrock":
+    if judge_backend() == "bedrock":
         response = client.messages.create(
             model=BEDROCK[model][1], max_tokens=8000, output_config={"effort": JUDGE_EFFORT},
             messages=[{"role": "user", "content": prompt}],
