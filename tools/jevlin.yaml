@@ -1,0 +1,19 @@
+tool: jevlin
+live_limit:          # a Jevlin project allows 120 requests a minute and 16 at once by default
+  per_minute: 100
+  concurrent: 8
+setups:
+  # Fast tier, list prices at docs.jevlin.ai/use/pricing (effective 2026-12-16).
+  # economy: Serper and Parallel fast. standard: Exa lite, Serper and Parallel fast.
+  jevlin_fast_economy:
+    name: Jevlin fast economy
+    options:
+      fast_set: economy
+    pricing:
+      list_usd: 0.0013
+  jevlin_fast_standard:
+    name: Jevlin fast standard
+    options:
+      fast_set: standard
+    pricing:
+      list_usd: 0.0053
