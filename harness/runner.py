@@ -22,6 +22,7 @@ from judge.board_summary import read_rows, write_summary
 from . import adapters, config
 from . import agent as agent_mod
 from .agent import BASELINES, over_search_budget, run_agent
+from .live_collect import limit_for
 from .model_client import agent_client
 
 
@@ -93,6 +94,8 @@ def run(questions: list[dict], vendor_keys: list[str], *, out_dir: Path, repeats
 
     model_client, grader = agent_client(), (judge_client() if grade else None)
     lock = threading.Lock()
+    # Pace searches to each tool's live_limit, so our own load doesn't cause 429s.
+    limits = {v: limit_for(v) for v in vendor_keys if v not in BASELINES and adapters.get(v).live_limit}
     if jobs and warm:
         warm_up(sorted({job[1] for job in jobs}))
 
@@ -101,7 +104,7 @@ def run(questions: list[dict], vendor_keys: list[str], *, out_dir: Path, repeats
         s = setup[q["search"]]
         result = run_agent(q["id"], q["question"], client=model_client, vendor=vendor, config=s["config"],
                            max_searches=s["searches"], max_fetches=s["fetches"], model=s["model"],
-                           today=today, effort=s["effort"])
+                           today=today, effort=s["effort"], limit=limits.get(vendor))
         row = result.to_dict()
         row.update({"repeat": rep, "reasoning_effort": s["effort"], "search_class": q["search"], "task": q["task"],
                     "area": q.get("area", ""), "question": q["question"], "reference_answer": q["answer"],
