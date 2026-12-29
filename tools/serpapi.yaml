@@ -1,0 +1,14 @@
+tool: serpapi
+setups:
+  serpapi_search_index:
+    name: SerpApi Search Index
+    options:
+      engine: search_index
+    pricing:         # Developer plan, $75 per 5,000 searches, serpapi.com/pricing
+      list_usd: 0.015
+  serpapi_google_light:
+    name: SerpApi Google Light
+    options:
+      engine: google_light
+    pricing:
+      list_usd: 0.015

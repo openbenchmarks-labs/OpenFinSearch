@@ -16,3 +16,4 @@ One file per search API. Each turns a query into that API's request and its repl
 - `perplexity.py` — Perplexity search. No page fetch.
 - `brave.py` — Brave search. No page fetch.
 - `serp.py` — Google results through a RapidAPI endpoint. No page fetch.
+- `serpapi.py` — SerpApi Search Index and Google Light. No page fetch.

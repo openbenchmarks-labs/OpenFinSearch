@@ -9,6 +9,7 @@ so every vendor is measured on what its own API returns.
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import re
 import socket
@@ -17,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -33,6 +34,18 @@ POOL_SIZE = 64
 _SESSIONS: dict[str, requests.Session] = {}
 _SESSIONS_LOCK = threading.Lock()
 _CONNECT = threading.local()
+_API_KEY_IN_URL = re.compile(r"([?&]api_key=)[^&#\s'\"\\]+", re.IGNORECASE)
+
+
+def _redact_http_log(record: logging.LogRecord) -> bool:
+    message = record.getMessage()
+    clean = _API_KEY_IN_URL.sub(r"\g<1>" + REDACTED, message)
+    if clean != message:
+        record.msg, record.args = clean, ()
+    return True
+
+
+logging.getLogger("urllib3.connectionpool").addFilter(_redact_http_log)
 
 
 def connect_ms() -> float:
@@ -189,11 +202,31 @@ def _redact(headers: dict[str, str]) -> dict[str, str]:
             for k, v in headers.items()}
 
 
-def _json_or_text(response: Any) -> Any:
+def _redact_value(value: Any, secret: re.Pattern[str]) -> Any:
+    if isinstance(value, str):
+        return secret.sub(REDACTED, value)
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            value[i] = _redact_value(item, secret)
+    if isinstance(value, dict):
+        renamed = []
+        for key, item in value.items():
+            value[key] = _redact_value(item, secret)
+            clean = secret.sub(REDACTED, key)
+            if clean != key:
+                renamed.append((key, clean))
+        for key, clean in renamed:
+            value[clean] = value.pop(key)
+    return value
+
+
+def _json_or_text(response: Any, secret: re.Pattern[str] | None) -> Any:
     try:
-        return response.json()
+        payload = response.json()
     except ValueError:
-        return {"_raw": str(getattr(response, "text", ""))[:100_000]}
+        text = str(getattr(response, "text", ""))
+        return {"_raw": (secret.sub(REDACTED, text) if secret else text)[:100_000]}
+    return _redact_value(payload, secret) if secret else payload
 
 
 def send(req: HttpRequest, *, retries: int = 3,
@@ -203,6 +236,13 @@ def send(req: HttpRequest, *, retries: int = 3,
     connection setup (DNS, TCP and TLS); each attempt records its own setup as connect_ms (0 on a reused
     connection)."""
     request_fn = request_fn or session_for(req.url).request
+    api_key = (req.params or {}).get("api_key")
+    secret = None
+    request_options = {}
+    if api_key:
+        forms = {api_key, quote(api_key, safe=""), quote_plus(api_key)}
+        secret = re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)))
+        request_options["allow_redirects"] = False
     connect_start = connect_ms()
     started = time.perf_counter()
     attempts: list[dict[str, Any]] = []
@@ -213,12 +253,12 @@ def send(req: HttpRequest, *, retries: int = 3,
         t0 = time.perf_counter()
         try:
             response = request_fn(method=req.method, url=req.url, headers=req.headers, json=req.body,
-                                  params=req.params, timeout=req.timeout)
-            payload = _json_or_text(response)
+                                  params=req.params, timeout=req.timeout, **request_options)
+            payload = _json_or_text(response, secret)
             setup = connect_ms() - connect_before
             attempts.append({"attempt": attempt, "status_code": response.status_code,
                              "latency_ms": round((time.perf_counter() - t0) * 1000 - setup), "connect_ms": round(setup)})
-            if response.ok:
+            if response.ok and (not secret or response.status_code < 300):
                 error = None
                 break
             error = f"HTTP {response.status_code}: {str(payload)[:500]}"
@@ -226,6 +266,8 @@ def send(req: HttpRequest, *, retries: int = 3,
                 break
         except Exception as exc:  # noqa: BLE001 - recorded; the agent sees an error result
             error = f"{type(exc).__name__}: {exc}"
+            if secret:
+                error = secret.sub(REDACTED, error)
             setup = connect_ms() - connect_before
             attempts.append({"attempt": attempt, "status_code": None,
                              "latency_ms": round((time.perf_counter() - t0) * 1000 - setup), "connect_ms": round(setup),
@@ -233,12 +275,14 @@ def send(req: HttpRequest, *, retries: int = 3,
             if attempt > retries:
                 break
         sleep_fn(min(2 ** (attempt - 1), 8))
+    raw_request = {"method": req.method, "url": req.url, "headers": _redact(req.headers),
+                   "body": req.body, "params": req.params}
+    if secret:
+        raw_request["params"] = _redact_value(dict(req.params), secret)
     return VendorCall(
         status="ok" if error is None else "error",
         latency_ms=round((time.perf_counter() - started) * 1000 - (connect_ms() - connect_start)),
-        raw_request={"method": req.method, "url": req.url, "headers": _redact(req.headers),
-                     "body": req.body, "params": req.params},
-        raw_response=payload, error=error, attempts=attempts,
+        raw_request=raw_request, raw_response=payload, error=error, attempts=attempts,
     )
 
 
@@ -308,6 +352,10 @@ class Adapter:
         bills in units whose count varies per call (Keenable: credits x list price per credit)."""
         return self.search_unit_cost_usd
 
+    def _parse_search(self, payload: dict[str, Any], max_results: int, live: bool
+                      ) -> tuple[list[dict[str, Any]], str | None]:
+        return (self.live_parse_hits(payload, max_results) if live else self.parse_hits(payload, max_results)), None
+
     def search(self, query: str, *, max_results: int = 10, live: bool = False,
                objective: str | None = None) -> VendorCall:
         """live=True is live lookup: the live_* hooks are used instead of search_request / parse_hits.
@@ -321,7 +369,10 @@ class Adapter:
         call = send(req)
         if call.status == "ok":
             payload = call.raw_response if isinstance(call.raw_response, dict) else {}
-            call.hits = self.live_parse_hits(payload, max_results) if live else self.parse_hits(payload, max_results)
+            call.hits, call.error = self._parse_search(payload, max_results, live)
+            if call.error:
+                call.status = "error"
+        if call.status == "ok":
             dates = result_dates(call.raw_response)
             for h in call.hits:
                 if dates.get(h.get("url")):

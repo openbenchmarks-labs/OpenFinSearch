@@ -1,6 +1,16 @@
 """Request and response contracts of individual adapters, and the publication dates added to hits."""
+import json
+import logging
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+from urllib.parse import quote, quote_plus
+
+import pytest
+import requests
+
 from harness import adapters, live_collect, search_api
 from harness.adapters.parallel import site_filters
+from harness.search_api import send
 
 
 def _reply(status, payload):
@@ -141,3 +151,113 @@ def test_epochal_live_search_entities_and_fetch(monkeypatch):
     assert sent[1].body == {"url": "https://a.example/", "max_characters": 100}
     assert page.page["text"] == "page" and page.page["final_url"] == "https://a.example/p"
     assert adapters.fetch("epochal", "https://a.example/", objective="o", max_chars=100).status == "error"
+
+
+_SERPAPI_KEY = "SENTINEL_" "SERP_KEY_99 +/"
+
+
+def _serpapi_wire(monkeypatch, payload):
+    def request(**kwargs):
+        sent.append(kwargs)
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(payload).encode()
+        return response
+
+    sent = []
+    monkeypatch.setenv("SERPAPI_API_KEY", _SERPAPI_KEY)
+    monkeypatch.setattr(search_api, "send", lambda req: send(req, request_fn=request, retries=0))
+    return sent
+
+
+@pytest.mark.parametrize("engine", ["search_index", "google_light"])
+def test_serpapi_maps_organic_results(monkeypatch, engine):
+    item = {"link": "https://a.example/", "title": "A", "snippet": "Excerpt", "date": "2026-12-01"}
+    sent = _serpapi_wire(monkeypatch, {"organic_results": [item, item, {}, {"link": "https://b.example/"},
+                                                         {"link": "https://c.example/"}]})
+    call = adapters.search(f"serpapi_{engine}", "site:sec.gov 10-K", max_results=2)
+    params = {"engine": engine, "q": "site:sec.gov 10-K", "api_key": _SERPAPI_KEY}
+    if engine == "search_index":
+        params["num"] = 2
+    assert sent[0]["params"] == params
+    assert call.status == "ok" and call.cost_usd == 0.015
+    assert [(h["url"], h["title"], h["snippet"]) for h in call.hits] == [
+        ("https://a.example/", "A", "Excerpt"), ("https://b.example/", "", "")]
+    assert call.hits[0]["published"] == "2026-12-01"
+    assert call.raw_request["params"]["api_key"] == search_api.REDACTED
+
+
+def test_serpapi_preserves_fixed_spelling_results_and_caps_search_index_request(monkeypatch):
+    sent = _serpapi_wire(monkeypatch, {
+        "search_metadata": {"status": "Success"},
+        "search_information": {"organic_results_state": "Empty showing fixed spelling results"},
+        "organic_results": [{"link": "https://a.example/"}],
+    })
+    call = adapters.search("serpapi_search_index", "Micosoft", max_results=250)
+    assert sent[0]["params"]["num"] == 100
+    assert call.status == "ok" and [h["url"] for h in call.hits] == ["https://a.example/"]
+
+
+@pytest.mark.parametrize("body", [
+    {"error": "Google hasn't returned any results for this query."},
+    {"search_information": {"organic_results_state": "Fully empty"}},
+])
+def test_serpapi_successful_empty_search_counts_as_a_search(monkeypatch, body):
+    _serpapi_wire(monkeypatch, {"search_metadata": {"status": "Success"}, **body})
+    call = adapters.search("serpapi_google_light", "no matches")
+    assert (call.status, call.hits, call.error, call.cost_usd) == ("ok", [], None, 0.015)
+
+
+def test_serpapi_failed_search_payload_is_not_empty_success(monkeypatch):
+    _serpapi_wire(monkeypatch, {"search_metadata": {"status": "Error"}, "error": f"Search failed with {_SERPAPI_KEY}"})
+    call = adapters.search("serpapi_search_index", "example")
+    assert (call.status, call.hits, call.cost_usd) == ("error", [], 0.0)
+    assert "Search failed" in call.error and "SENTINEL_SERP_KEY_99" not in repr(call)
+
+
+def test_serpapi_transport_error_is_redacted_on_every_attempt(monkeypatch):
+    monkeypatch.setenv("SERPAPI_API_KEY", _SERPAPI_KEY)
+    monkeypatch.setattr(search_api, "send", lambda req: send(req, request_fn=request, sleep_fn=lambda _: None))
+
+    def request(**kwargs):
+        url = requests.Request("GET", kwargs["url"], params=kwargs["params"]).prepare().url
+        raise requests.Timeout(f"Could not reach {url} ({_SERPAPI_KEY}, {quote(_SERPAPI_KEY, safe='')})")
+
+    call = adapters.search("serpapi_search_index", "example")
+    assert call.status == "error" and "Timeout: Could not reach" in call.error
+    assert len(call.attempts) > 1
+    assert "SENTINEL_SERP_KEY_99" not in repr(call)
+
+
+@pytest.mark.parametrize("status", [302, 401])
+def test_serpapi_http_failure_keeps_key_out_of_evidence_and_logs(monkeypatch, caplog, status):
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            received.append(self.path)
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "/other?" + f"api_key={quote_plus(_SERPAPI_KEY)}")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": f"Denied {_SERPAPI_KEY}", "url": self.path}).encode())
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    caplog.set_level(logging.DEBUG, logger="urllib3.connectionpool")
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            request = search_api.HttpRequest("GET", f"http://127.0.0.1:{server.server_port}/search", {},
+                                             params={"q": "example", "api_key": _SERPAPI_KEY}, timeout=2)
+            call = send(request, retries=0)
+        finally:
+            server.shutdown()
+            worker.join()
+    assert len(received) == 1 and f"api_key={quote_plus(_SERPAPI_KEY)}" in received[0]
+    assert call.status == "error" and call.error.startswith(f"HTTP {status}:")
+    assert "GET /search?q=example" in caplog.text and "api_key=***REDACTED***" in caplog.text
+    assert "SENTINEL_SERP_KEY_99" not in repr(call) + caplog.text
