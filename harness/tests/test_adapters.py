@@ -141,3 +141,31 @@ def test_epochal_live_search_entities_and_fetch(monkeypatch):
     assert sent[1].body == {"url": "https://a.example/", "max_characters": 100}
     assert page.page["text"] == "page" and page.page["final_url"] == "https://a.example/p"
     assert adapters.fetch("epochal", "https://a.example/", objective="o", max_chars=100).status == "error"
+
+
+def test_jevlin_fast_presets(monkeypatch):
+    assert {"jevlin_fast_economy", "jevlin_fast_standard"} <= set(adapters.BOARD_VENDORS)
+    assert adapters.required_env(["jevlin_fast_economy"]) == ["JEVLIN_API_KEY"]
+    monkeypatch.setenv("JEVLIN_API_KEY", "k")
+    monkeypatch.delenv("JEVLIN_BASE_URL", raising=False)
+    merged = {"merged": [
+        {"url": "https://a.example/10-q", "title": "A", "excerpt": "CET1 was 11.7%", "published": "2026-07-28T00:00:00Z",
+         "found_by": [{"provider": "exa-lite", "rank": 1}, {"provider": "serper", "rank": 3}]},
+        {"url": "https://a.example/10-q", "title": "A again", "excerpt": "dup"},
+        {"url": "https://b.example/", "title": "B", "excerpt": "y", "found_by": [{"provider": "parallel-fast", "rank": 2}]}],
+        "usage": {"cost_micros": 5300}}
+    sent = _scripted(monkeypatch, [_reply(200, merged), _reply(200, {"merged": []}), _reply(200, {"merged": []})])
+    call = adapters.search("jevlin_fast_standard", "Trustmark CET1 2Q26")
+    assert sent[0].url == "https://api.jevlin.ai/v1/search" and sent[0].headers["Authorization"] == "Bearer k"
+    assert sent[0].body == {"query": "Trustmark CET1 2Q26", "tier": "fast", "fast_set": "standard", "view": "merged",
+                            "max_results": 10, "merged_limit": 10, "page_chars": 4000, "cache": "refresh"}
+    assert [h["url"] for h in call.hits] == ["https://a.example/10-q", "https://b.example/"]
+    assert call.hits[0]["snippet"] == "CET1 was 11.7%" and call.hits[0]["published"] == "2026-07-28"
+    assert call.hits[0]["metadata"]["found_by"] == ["exa-lite", "serper"] and "published" not in call.hits[1]
+    assert call.cost_usd == 0.0053
+    assert adapters.search("jevlin_fast_economy", "q").cost_usd == 0.0013 and sent[1].body["fast_set"] == "economy"
+    adapters.search("jevlin_fast_economy", "site:www.sec.gov/Archives Trustmark 10-Q", objective="Find the CET1 ratio")
+    assert sent[2].body["query"] == "Trustmark 10-Q" and sent[2].body["domain_filter"] == ["sec.gov"]
+    assert sent[2].body["objective"] == "Find the CET1 ratio"
+    monkeypatch.setenv("JEVLIN_BASE_URL", "https://router.example/")
+    assert adapters.get("jevlin_fast_standard").search_request("q", 10).url == "https://router.example/v1/search"

@@ -27,9 +27,9 @@ Under the board, two model baselines show what a search API adds: the same agent
 
 ## Tools evaluated
 
-13 search tools (18 setups) configured in [`tools/`](tools/README.md):
+14 search tools (20 setups) configured in [`tools/`](tools/README.md):
 
-`brave`, `epochal`, `exa`, `firecrawl`, `keenable`, `nimble`, `parallel`, `perplexity`, `serp`, `tako`, `tavily`, `tinyfish`, `you`
+`brave`, `epochal`, `exa`, `firecrawl`, `jevlin`, `keenable`, `nimble`, `parallel`, `perplexity`, `serp`, `tako`, `tavily`, `tinyfish`, `you`
 
 ## Dataset
 
