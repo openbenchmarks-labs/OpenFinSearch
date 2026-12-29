@@ -85,6 +85,12 @@ class Limit:
     def release(self) -> None:
         self.sem.release()
 
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *_exc) -> None:
+        self.release()
+
 
 _limits: dict[str, Limit] = {}
 _limits_lock = threading.Lock()

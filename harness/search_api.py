@@ -256,7 +256,7 @@ def assert_public_url(url: str) -> None:
 
 class Adapter:
     """Subclass this to add a search API. Implement the two search methods, and the two fetch methods too if the
-    API has a page-extraction endpoint (and set native_fetch). The key, name, prices and live-lookup pacing of
+    API has a page-extraction endpoint (and set native_fetch). The key, name, prices and pacing of
     each setup come from tools/<tool>.yaml (see harness/adapters/__init__.py)."""
 
     key: str = ""                          # setup name used on the command line and the board
@@ -264,7 +264,7 @@ class Adapter:
     env_keys: tuple[str, ...] = ()         # environment variables the adapter needs
     search_unit_cost_usd: float | None = None   # list price per search, used when the response has no cost
     fetch_unit_cost_usd: float | None = None
-    live_limit: dict[str, float] | None = None  # live-lookup pacing per API key: rps, per_minute, concurrent
+    live_limit: dict[str, float] | None = None  # search pacing per API key: rps, per_minute, concurrent
     native_fetch: bool = False
     objective_search: bool = False         # the API takes a research objective with the keyword query; the agent
                                            # then writes both, and search_request gets `objective`

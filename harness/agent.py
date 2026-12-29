@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
@@ -285,8 +286,10 @@ def run_agent(
     model: str,
     today: str | None = None,
     effort: str,
+    limit: Any = None,
 ) -> RunResult:
-    """vendor: a search API key, or a model baseline (BASELINES)."""
+    """vendor: a search API key, or a model baseline (BASELINES).
+    limit: the vendor's pacing (live_collect.Limit), held for each search. The wait is not in the search latency."""
     run = RunResult(question_id, vendor, config, max_searches, max_fetches, model)
     fetch_clause = f" and up to {max_fetches} web_fetch call(s)" if max_fetches else " (no page fetching)"
     if vendor == NO_SEARCH:
@@ -363,7 +366,8 @@ def run_agent(
                     continue
                 query = str(args.get("search_query") or args.get("query") or "").strip()
                 objective = str(args.get("objective") or "").strip()
-                vc = adapters.search(vendor, query, max_results=MAX_RESULTS, objective=objective or None)
+                with limit or nullcontext():
+                    vc = adapters.search(vendor, query, max_results=MAX_RESULTS, objective=objective or None)
                 hits = vc.hits or []
                 latency, total, n_attempts, setup_ms = _timing(vc)
                 turn_tool_ms = max(turn_tool_ms, latency)
