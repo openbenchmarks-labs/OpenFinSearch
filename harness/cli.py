@@ -43,8 +43,9 @@ def _vendor_list(raw: str) -> list[str]:
 def cmd_vendors(_args) -> None:
     for k, a in adapters.REGISTRY.items():
         have = all(os.environ.get(e) for e in a.env_keys)
+        price = "variable pricing" if a.search_unit_cost_usd is None else f"${a.search_unit_cost_usd}/search"
         print(f"{k:22} {a.provider:26} fetch={'yes' if a.native_fetch else 'no ':3}  "
-              f"${a.search_unit_cost_usd}/search  {', '.join(a.env_keys)}{'' if have else '  (key not set)'}")
+              f"{price}  {', '.join(a.env_keys)}{'' if have else '  (key not set)'}")
 
 
 def cmd_run(args) -> None:

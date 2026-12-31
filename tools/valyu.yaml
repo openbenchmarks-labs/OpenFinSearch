@@ -1,0 +1,7 @@
+tool: valyu
+setups:
+  valyu_web:
+    name: Valyu Web
+    options:
+      # https://docs.valyu.ai/pricing — $10 / 1,600 PAYG credits × 0.1 credit per web result
+      result_usd: 0.000625

@@ -25,6 +25,7 @@ from .serp import Serp
 from .tako import Tako
 from .tavily import Tavily
 from .tinyfish import TinyFish
+from .valyu import Valyu
 from .you import You
 
 TOOLS_DIR = Path(__file__).resolve().parents[2] / "tools"
@@ -33,6 +34,7 @@ ADAPTERS: dict[str, type[Adapter]] = {
     "exa": Exa, "parallel": Parallel, "you": You, "tavily": Tavily, "nimble": Nimble, "firecrawl": Firecrawl,
     "tako": Tako, "tinyfish": TinyFish, "perplexity": Perplexity, "brave": Brave, "serp": Serp, "keenable": Keenable,
     "epochal": Epochal,
+    "valyu": Valyu,
 }
 
 REGISTRY: dict[str, Adapter] = {}

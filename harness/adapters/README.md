@@ -15,4 +15,5 @@ One file per search API. Each turns a query into that API's request and its repl
 - `epochal.py` — Epochal Live Search and Live Fetch. A result that is an Epochal World page (a stock, a company) has its structured data added to the snippet.
 - `perplexity.py` — Perplexity search. No page fetch.
 - `brave.py` — Brave search. No page fetch.
+- `valyu.py` — Valyu Web (`valyu_web`). Uses the search response's content or description, without a separate fetch. Charges the list price per web result before URL deduplication.
 - `serp.py` — Google results through a RapidAPI endpoint. No page fetch.
