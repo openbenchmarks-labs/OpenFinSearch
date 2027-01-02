@@ -97,4 +97,4 @@ Tolerance:
 Candidate answer:
 {candidate}
 
-Reply with JSON only: {{"correct": true or false, "reason": "<one sentence>"}}
+Reply with JSON only: {{"correct": true or false, "reason": "<one sentence>", "failure_mode": null if correct else one of "trap_hit", "partial_answer", "precision_tolerance", "wrong_or_missing"}}
