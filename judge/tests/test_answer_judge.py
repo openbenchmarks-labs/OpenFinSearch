@@ -43,3 +43,17 @@ def test_judge_model_and_trap_reach_the_prompt(monkeypatch):
     aj.judge(client, q, "A")
     assert [s["model"] for s in client.sent[2:]] == ["us.anthropic.claude-sonnet-5-5", "anthropic.claude-opus-5-5"]
     assert "betas" not in client.sent[2]
+
+
+def test_judge_returns_failure_mode():
+    from types import SimpleNamespace as NS
+    from judge import answer_judge as aj
+
+    class FailClient(FakeClient):
+        def create(self, **kw):
+            return NS(stop_reason="end_turn", model="x", usage=NS(input_tokens=10, output_tokens=4),
+                      content=[NS(type="text", text='{"correct": false, "reason": "prior quarter", "failure_mode": "trap_hit"}')])
+
+    r = aj.judge(FailClient(), {"question": "Q?", "answer": "A"}, "wrong")
+    assert r["correct"] is False and r["failure_mode"] == "trap_hit"
+    assert aj.judge(FakeClient(), {"question": "Q?", "answer": "A"}, "A")["failure_mode"] is None

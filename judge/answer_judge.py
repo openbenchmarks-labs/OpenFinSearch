@@ -24,6 +24,7 @@ BEDROCK = {JUDGE_MODEL: ("AnthropicBedrockMantle", "anthropic.claude-opus-5-5"),
            FILINGS_JUDGE_MODEL: ("AnthropicBedrock", "us.anthropic.claude-sonnet-5-5")}
 JUDGE_PROMPT = (Path(__file__).parent / "answer_judge_prompt.txt").read_text().rstrip("\n")
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+FAILURE_MODES = ("trap_hit", "partial_answer", "precision_tolerance", "wrong_or_missing")
 
 # Filings keys often list a rounded "Also accept" form next to an exact figure with a tight tolerance.
 FILINGS_RULES = """
@@ -103,4 +104,7 @@ def judge(client: Any, q: dict[str, Any], candidate: str, model: str = JUDGE_MOD
     verdict = parse_judge_payload(text)
     if "correct" not in verdict:
         return base | {"correct": False, "reason": f"unparseable judge output: {text[:200]}", "judge_error": "parse"}
-    return base | {"correct": bool(verdict["correct"]), "reason": str(verdict.get("reason", ""))}
+    correct = bool(verdict["correct"])
+    mode = verdict.get("failure_mode")
+    failure_mode = mode if (not correct and mode in FAILURE_MODES) else None
+    return base | {"correct": correct, "reason": str(verdict.get("reason", "")), "failure_mode": failure_mode}
